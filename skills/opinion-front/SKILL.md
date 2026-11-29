@@ -1,41 +1,53 @@
 ---
 name: opinion-front
-description: 锋面 2.0（Opinion Front）全网争议监测与辩论深读工作流：每日采集全网中英文最高热度事件、新闻与观点（知乎/微博/B站/虎扑/豆瓣 + Hacker News/Reddit + Google News/主流媒体 RSS + X），严格以争议程度为收录标准，跨平台聚合成完整、犀利、极具戏剧张力的「辩论交锋卷宗」，并支持 X 观点流、关注名单、瑞士风海报与本地选题/闪念库。当用户提到「今日锋面」「锋面」「全网争议」「今天大家在吵什么」「热点辩论」「X 争议观点」「观点选题」或「关注名单」时激活。
+description: 锋面 · 每日观点（Opinion Front）工作流：调阅每日 X 争议观点日报、一键同步 gavinmind.com/front/、本地抓取与 Antigravity 原生 AI 观点筛选/争议焦点深读、管理关注名单，以及将高争议观点转为选题、闪念、语录卡与文章大纲。当用户提到「今日锋面」「锋面」「X 争议观点」「大佬吵什么」「观点选题」或「关注名单」时激活。
 ---
 
-# 锋面 2.0 · 全网争议雷达 × 辩论交锋卷宗
+# 锋面 · 每日观点（Opinion Front）
 
-「锋面 2.0」从单一 X 平台升级为**全网多源争议监测引擎**：每天监测中英文全网最高热度的**事件、新闻与观点**，严格以**争议程度 × 热度 × 立场撕裂度**为收录标准，把同一事件跨平台的报道与交锋聚合成**深度议题卡**，并用**完整、有逻辑对抗感与阅读吸引力的「辩论交锋风」**呈现。
+「锋面」源自 `https://gavinmind.com/front/`，核心理念：**只要观点，不要新闻；按争议度排序**（`0.45×回复比 + 0.30×引用比 + 0.25×爆发倍数`，叠加回复规模权重），服务于观点型创作者的每日选题与深度拆解。
 
----
+## 常见场景与标准流程
 
-## 核心场景与标准工作流
+### 1. 「今日锋面」/ 梳理今天最值得写的观点
+1. 调用 `open_opinion_front`（同时把交互面板展开给用户）或 `get_daily_front` 读取最新一期日报。
+2. 若本地还没有今天（或最近一期）的日报，或用户希望补充 X 以外的全网热点：
+   - 优先调用 `sync_from_live_site`（秒级同步 `gavinmind.com/front/` 现成日报，不额外消耗 `twitterapi.io` 额度）。
+   - 调用 `fetch_multi_source_candidates` 可在 X 之外免费补充采集知乎热榜、微博热搜、B站热门、虎扑/豆瓣、Hacker News、Reddit 与主流新闻/自定义 RSS 的高热候选，直接进入同一套争议度筛选、深读与瑞士风海报模板。
+   - 如果用户明确要求“本地从 X 重新抓一轮”，再调用 `fetch_x_candidates`。
+3. 结合争议度、立场分裂度（越接近 50/50 或「被反驳」越有讨论张力）和中文语境本土化潜力，向用户提炼 **3–5 条最值得写的观点**：
+   - 每条给出一句话论点、争议度与立场比例、核心冲突，以及 **2 个可直接落笔的切入角度**（如反着写、中国本土化映射、结合个人实践经历）。
+   - 询问是否直接存入本地「选题池 / 闪念库」（`save_creator_note`）或起文章/短视频大纲。
 
-### 1. 「今日锋面」/ 梳理今天全网最有争议的热点与观点（默认主流程）
-1. 调用 `open_opinion_front(view="issues")`（展开交互面板）或 `get_daily_issues` 检查今日全网争议榜。
-2. 若本地今天尚无全网争议卷宗：
-   - 调用 `fetch_multi_source()` 一键并发抓取免费公开信源（知乎热榜、微博热搜、B站热门、虎扑/豆瓣、Hacker News、Reddit、Google News/主流媒体 RSS）并融合本地今日 X 数据（若用户希望同时拉最新 X 数据，可先 `sync_from_live_site` 或 `fetch_x_candidates`）。
-   - 若用户未配置外部 LLM Key（或未开启 `run_llm`），直接由当前 Antigravity 模型零成本完成「**聚类筛选 → 辩论交锋风深读**」：
-     1. 调用 `get_pending_signals(day, limit=75)` 读取多源原始信号与真实评论样本。
-     2. **严格以争议程度筛选**：剔除高热但一边倒无争议的纯灾害、官宣、促销、娱乐八卦；把指向同一事件的跨平台信号聚合成 **Top 6–8 个最具争议的焦点议题**。
-     3. **按「辩论交锋风」撰写完整卷宗**（绝不用干瘪的 20–35 字短句敷衍！）：
-        - `title`：精准有力的议题标题（15–28 字）
-        - `hook`：**吸睛开场钩子**（40–80 字，一句话点爆冲突感或反常识张力）
-        - `background`：**完整事件脉络**（160–260 字，交代导火索、关键事实与各方动作，读完无需再去搜新闻）
-        - `debate_motion`：**正式核心辩题**（辩论赛风格，20–45 字，直击本质分歧）
-        - `pro_case` & `con_case`：**正反完整立论**——包含鲜明立场宣言 `stance`、2–3 条完整论证链 `arguments`（每条必须写透 `point` 论点 + 90–150 字完整 `reasoning` 逻辑推演与论据 + `premise` 隐含价值前提），以及来自素材的真实代表原声 `voices`（保留真实平台与 `url`，绝不编造链接）
-        - `cross_exam`：**回合式互相质询**（2–3 轮，`round_title` + 70–120 字直击对方死穴的犀利 `challenge` + 70–120 字正面拆招 `rebuttal`）
-        - `third_view`：**第三视角 / 破局洞察**（150–240 字，跳出非黑即白，揭示深层结构性矛盾、利益博弈或长期周期变量）
-        - `creator_kit`：可直接用于文章/视频的 80–120 字强钩子 `opening_script`、3 个高张力切入角度 `angles`、一句传播金句 `quote`
-        - `signal_ids`：关联的原始信号 ID 数组（系统会自动回填可点击的多源原链与覆盖平台）
-     4. 调用 `submit_issue_dossiers(day, issues=[...], issue_points=[3句今日全网锋面速览], signal_ids_processed=[...])` 写回本地 SQLite。
-     5. 最后调用 `open_opinion_front(day, view="issues")` 刷新面板，并在对话中用同样**完整、有戏剧张力的辩论交锋风**为用户重点推荐今日最值得读/写的 2–3 场焦点交锋。
+### 2. Antigravity 原生 AI 筛选与深读（零额外 LLM Key 模式）
+当本地用 `fetch_x_candidates` 或 `fetch_multi_source_candidates` 抓取了新候选且未配置外部 DeepSeek Key 时，直接由当前对话模型完成两阶段分析：
 
-### 2. X 观点流（保留原 1.0 双线能力）
-- 当用户明确只看 X 平台观点时，可调用 `open_opinion_front(view="home")` 或 `get_daily_front`。
-- 无本地 X 数据时优先 `sync_from_live_site`（秒级同步 `gavinmind.com/front/`）；用户明确要求本地重抓时调用 `fetch_x_candidates`，并沿用 `get_pending_for_ai` → `submit_ai_analysis`（`classify` / `deep` / `digest`）流程。
+1. **阶段一：观点筛选（`stage=0` → `classify`）**
+   - 调用 `get_pending_for_ai(day, stage=0, limit=12)` 获取待筛选原帖。
+   - 按严格标准逐条判断：
+     - **保留（`op: true`）**：对科技与 AI、商业与创业、职业与财富、教育、婚恋与两性、社会与文化、公共政策、人生哲学表达了可争论立场、判断或价值观的帖子。
+     - **丢弃（`op: false`）**：纯新闻/事实播报、产品发布/广告、活动通知、日常寒暄/玩梗、只有链接、纯提问。
+   - 保留的条目产出：`claim`（≤40 字犀利中文论点，不加引号）、`zh`（忠实中文翻译）、`topic`（2–6 字话题名）、`grp`（`tech` / `invest` / `biz` / `culture` / `zh`）。
+   - 调用 `submit_ai_analysis(day, kind="classify", items=[...])` 写回。
 
-### 3. 选题池、闪念库、瑞士风海报与关注名单
-- **收藏全网辩论卷宗或 X 观点**：调用 `save_creator_note(issue_id=..., kind="topic" | "memo")` 或 `save_creator_note(item_id=..., kind="topic" | "memo")`，自动写入 SQLite 并导出完整结构化 Markdown（支持指向 Obsidian 仓库）。
-- **一键生成瑞士风 3:4 观点/辩论海报**：在「全网争议榜」或「X 观点流」点击任意卡片的「生成海报」，实时预览与微调文案，一键导出 `2160×2880` 高清 PNG 并可选同步 iCloud Drive。
-- **跨期检索与名单管理**：`search_opinions` 同时检索历史全网争议议题与 X 观点；`manage_watchlist` 管理 X 关注名单。
+2. **阶段二：争议焦点深读（`stage=2` → `deep`）**
+   - 调用 `get_pending_for_ai(day, stage=2, limit=6)` 获取观点 + 从 `twitterapi.io` 抓回并缓存的真实前 30 条高赞回复（带 `#n` 编号和点赞数 `l`）。
+   - 逐条提炼：
+     - `crux`：一句 ≤30 字中文问句，直击双方真正在争什么（不要复述原帖）。
+     - `pro_pct`：支持原帖回复的大致百分比（整数 0–100）。
+     - `pro_points` / `con_points`：各 2–3 条 `{"k":"2-6字关键词","t":"35字内解释"}`，互不重复。
+     - `pro_voice` / `con_voice`：`{"n": 真实回复编号, "zh": "40字内中文翻译"}` 或 `null`（**必须严格对应返回的真实 `#n` 编号，绝不编造点赞数**）。
+     - `pro` / `con`：各一句 ≤50 字总括。
+     - `angles`：2–3 个适合中文观点型博主的切入角度（反着写、本土化、行业经验切入）。
+     - `quote`：一句 ≤20 字适合做语录卡的短句。
+   - 调用 `submit_ai_analysis(day, kind="deep", items=[...])` 写回。
+
+3. **阶段三：生成今日要点（`digest`）**
+   - 综合当天 Top 争议观点，写 3 句 ≤45 字的中文「今日要点」，调用 `submit_ai_analysis(day, kind="digest", points=[...])`。
+   - 最后调用 `open_opinion_front(day)` 刷新交互面板展示成品。
+
+### 3. 选题池、闪念库、观点海报与关注名单
+- **一键生成瑞士风观点海报**：在交互面板选中任意一条观点，点击卡片上的「生成海报」，即可实时预览 3:4 纯白瑞士冷峻黑体海报（固定署名 `科技漫游Gavin.MindIO`），支持原地微调文案、切换标准/留白版式与瑞士红黑/冷蓝砖红配色，勾选「自动存 iCloud」一键导出 `2160×2880` 高清 PNG 至本地归档并同步到 iCloud Drive（`科技漫游-每日观点海报`），手机端直接下载发布。
+- 收藏观点：调用 `save_creator_note(item_id, kind="topic" | "memo")`，自动写入 SQLite 并导出 Markdown。
+- 查看归档：调用 `list_creator_notes` 读取选题池与闪念，辅助用户起大纲、写金句或做语录卡。
+- 名单管理：调用 `manage_watchlist` 查看 72+ 关注账号、批量粘贴新增、换组或查看近 7 天上榜 ≥3 次的名单外建议加入作者。

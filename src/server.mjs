@@ -9,18 +9,15 @@ import {
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FrontDB, GROUPS, ISSUE_CATEGORIES, PLATFORM_LABELS, todayStr } from './db.mjs';
+import { FrontDB, GROUPS, todayStr } from './db.mjs';
 import {
   applyClassification,
   applyDeepRead,
-  applyIssueDossiers,
   checkBalance,
-  fetchMultiSourceSignals,
+  fetchMultiSourceCandidates,
   fetchXCandidates,
   getPendingForAI,
-  getPendingSignalsForAI,
   recomputeDigestMeta,
-  runAutoIssuePipeline,
   runAutoLLM,
   syncFromLiveSite,
 } from './pipeline.mjs';
@@ -50,7 +47,7 @@ function readAppHtml() {
   return fs.readFileSync(htmlPath, 'utf8');
 }
 
-function buildDayPayload(requestedDay = '', view = 'issues') {
+function buildDayPayload(requestedDay = '', view = 'home') {
   const daysList = db.listDays(30);
   const today = todayStr();
   let day = requestedDay && /^\d{4}-\d{2}-\d{2}$/.test(requestedDay)
@@ -59,9 +56,7 @@ function buildDayPayload(requestedDay = '', view = 'issues') {
 
   const dayRow = db.getDayRow(day);
   const items = dayRow ? db.getItemsByDay(day, { includeHidden: true, minStage: 2, limit: 120 }) : [];
-  const issues = db.getIssuesByDay(day, { includeHidden: true, limit: 40 });
   const pending = db.getPendingCounts(day);
-  const signalCounts = db.getSignalCounts(day);
   const vaultCounts = db.getVaultCounts();
   const accountsCount = db.getAccounts(false).length;
 
@@ -72,12 +67,8 @@ function buildDayPayload(requestedDay = '', view = 'issues') {
     days: daysList.map((d) => d.day),
     dayRow,
     items,
-    issues,
     pending,
-    signalCounts,
     groups: GROUPS,
-    issueCategories: ISSUE_CATEGORIES,
-    platformLabels: PLATFORM_LABELS,
     vaultCounts,
     accountsCount,
     settings: db.getPublicSettings(),
@@ -85,50 +76,31 @@ function buildDayPayload(requestedDay = '', view = 'issues') {
 }
 
 function summarizeDayForModel(payload) {
-  const { day, dayRow, items, issues, pending, signalCounts } = payload;
-  const visibleIssues = (issues || []).filter((i) => !i.hidden);
-  const visibleItems = (items || []).filter((i) => !i.hidden);
-
-  if (visibleIssues.length === 0 && visibleItems.length === 0) {
+  const { day, dayRow, items, pending } = payload;
+  if (!dayRow || items.length === 0) {
     return [
-      `【锋面 2.0 · ${day}】本地暂无该日全网争议卷宗与 X 观点日报。`,
-      signalCounts?.signals_pending > 0
-        ? `已有 ${signalCounts.signals_pending} 条多源原始信号待聚类深读，可调用 get_pending_signals 梳理今日全网争议议题。`
-        : '可以调用 fetch_multi_source 一键抓取全网多源热点（知乎/微博/B站/虎扑/HN/Reddit/主流新闻/X），或调用 sync_from_live_site 同步 X 观点日报。',
+      `【锋面 · ${day}】本地暂无该日观点日报。`,
+      pending.raw_pending > 0
+        ? `已有 ${pending.raw_pending} 条待筛选原帖，可调用 get_pending_for_ai 进行筛选深读。`
+        : '可以调用 sync_from_live_site 同步 gavinmind.com/front/ 最新日报，或调用 fetch_x_candidates 从 X 抓取。',
     ].join('\n');
   }
-
-  const lines = [];
-  if (visibleIssues.length > 0) {
-    lines.push(
-      `【锋面 2.0 · 全网争议榜 · ${day}】监测信号 ${signalCounts?.signals_total || dayRow?.signals_count || 0} 条 → 深度争议议题 ${visibleIssues.length} 份`
-    );
-    if (dayRow?.issue_points?.length) {
-      lines.push('今日全网锋面速览：');
-      dayRow.issue_points.forEach((p, idx) => lines.push(`${idx + 1}. ${p}`));
-    }
-    lines.push('\n全网争议议题 Top 8：');
-    visibleIssues.slice(0, 8).forEach((iss, idx) => {
-      lines.push(
-        `${idx + 1}. [争议度 ${iss.controversy_score} · 热度 ${iss.heat_score} · ${iss.category_label}] ${iss.title}（${iss.platforms.join('/')}）` +
-        (iss.debate_motion ? `｜辩题：${iss.debate_motion}` : '')
-      );
-    });
+  const visible = items.filter((i) => !i.hidden);
+  const lines = [
+    `【锋面 · ${day}】抓取 ${dayRow.fetched} 条 → 观点 ${visible.length} 条（来源：${dayRow.source === 'live_sync' ? '现网同步' : '本地引擎'}）`,
+  ];
+  if (dayRow.points?.length) {
+    lines.push('今日要点：');
+    dayRow.points.forEach((p, idx) => lines.push(`${idx + 1}. ${p}`));
   }
-
-  if (visibleItems.length > 0) {
+  lines.push('\n高争议观点 Top 10：');
+  visible.slice(0, 10).forEach((it, idx) => {
     lines.push(
-      `\n【X 观点流 · ${day}】抓取 ${dayRow?.fetched || 0} 条 → 观点 ${visibleItems.length} 条`
+      `${idx + 1}. [争议度 ${it.score} · ${it.topic || it.grp_label}] @${it.author}：「${it.claim_zh}」` +
+      (it.crux ? `｜争议焦点：${it.crux}（支持 ${it.pro_pct}% / 反对 ${100 - it.pro_pct}%）` : '') +
+      `｜${it.url}`
     );
-    visibleItems.slice(0, 5).forEach((it, idx) => {
-      lines.push(
-        `${idx + 1}. [争议度 ${it.score} · ${it.topic || it.grp_label}] @${it.author}：「${it.claim_zh}」`
-      );
-    });
-  } else if (pending?.raw_pending > 0) {
-    lines.push(`\n（X 观点流还有 ${pending.raw_pending} 条待筛选原帖）`);
-  }
-
+  });
   return lines.join('\n');
 }
 
@@ -138,16 +110,16 @@ const TOOLS = [
   /* -------------------- Primary UI Entrypoint Tool -------------------- */
   {
     name: 'open_opinion_front',
-    title: '锋面 2.0 · 全网争议与每日观点',
-    description: '打开「锋面 2.0」(Opinion Front) 交互式界面，默认展示「全网争议榜」（跨平台热点事件与辩论交锋卷宗），同时支持一键切换「X 观点流」「关注名单」「选题/闪念库」与「引擎信源设置」。所有参数均为可选。',
+    title: '锋面 · 每日观点',
+    description: '打开「锋面 · 每日观点」(Opinion Front) 交互式界面，可查看每日 X 争议观点、正反核心论点、关注名单与本地选题/闪念库。所有参数均为可选。',
     inputSchema: {
       type: 'object',
       properties: {
         day: { type: 'string', description: '指定日期 YYYY-MM-DD，留空默认最新一期' },
         view: {
           type: 'string',
-          enum: ['issues', 'home', 'accounts', 'vault', 'settings'],
-          description: '初始视图：issues（全网争议榜，默认）、home（X 观点流）、accounts（关注名单）、vault（选题/闪念库）、settings（设置）',
+          enum: ['home', 'accounts', 'vault', 'settings'],
+          description: '初始视图：home（每日观点）、accounts（关注名单）、vault（选题/闪念库）、settings（设置）',
         },
       },
     },
@@ -155,80 +127,14 @@ const TOOLS = [
       ui: { resourceUri: APP_URI },
       'com.google.antigravity/ui': {
         entrypoints: [
-          { type: 'aux_pane', title: '锋面 2.0 · 全网争议' },
-          { type: 'global', title: '锋面 2.0 · 全网争议' },
+          { type: 'aux_pane', title: '锋面 · 每日观点' },
+          { type: 'global', title: '锋面 · 每日观点' },
         ],
       },
     },
   },
 
   /* -------------------- Model-Callable Data & Pipeline Tools -------------------- */
-  {
-    name: 'fetch_multi_source',
-    title: '采集全网多源热点与争议信号',
-    description: '从免费公开信源（知乎热榜、微博热搜、B站热门、虎扑/豆瓣、Hacker News、Reddit、Google News 与主流媒体/自定义 RSS）并融合本地今日 X 数据，抓取过去 24 小时最热事件、新闻与高争议讨论。若已配置外部 LLM Key 且 run_llm=true 则自动完成聚类与辩论卷宗生成；否则入库供当前 Antigravity 模型零成本深度梳理。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        day: { type: 'string', description: '目标日期 YYYY-MM-DD，默认今天' },
-        run_llm: { type: 'boolean', description: '若配置了外部 LLM Key，是否全自动聚类并生成辩论交锋卷宗（默认 false，交由当前对话模型处理）' },
-        max_issues: { type: 'number', description: '自动生成时的最大议题数，默认 6' },
-      },
-    },
-  },
-  {
-    name: 'get_daily_issues',
-    title: '读取全网争议榜与辩论卷宗',
-    description: '获取指定日期（默认最新一期）的全网高争议议题榜及完整「辩论交锋卷宗」（吸睛钩子、完整事件脉络、核心辩题、正反完整论证链、回合式互相质询、第三视角破局、创作者弹药库与多源原链）。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        day: { type: 'string', description: '日期 YYYY-MM-DD，留空默认最新一期' },
-        category: { type: 'string', enum: ['', 'tech', 'biz', 'society', 'policy', 'life'], description: '按议题分类筛选' },
-        limit: { type: 'number', description: '返回条数上限，默认 15' },
-      },
-    },
-  },
-  {
-    name: 'get_pending_signals',
-    title: '获取待聚类深读的多源热点信号',
-    description: '读取本地已采集的多源原始信号（含平台、归一化热度、争议提示、摘要与真实热评样本），供当前 Antigravity 模型跨平台聚类、以争议度筛选，并撰写完整的「辩论交锋卷宗」。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        day: { type: 'string', description: '日期 YYYY-MM-DD，默认今天' },
-        limit: { type: 'number', description: '返回条数上限，默认 75' },
-        include_clustered: { type: 'boolean', description: '是否包含已聚类过的信号，默认 false' },
-      },
-    },
-  },
-  {
-    name: 'submit_issue_dossiers',
-    title: '写回全网争议辩论卷宗',
-    description: '将当前模型聚类并深度撰写的「辩论交锋卷宗」及今日全网锋面速览写回本地 SQLite，立即在交互式「全网争议榜」面板展示。',
-    inputSchema: {
-      type: 'object',
-      required: ['issues'],
-      properties: {
-        day: { type: 'string', description: '日期 YYYY-MM-DD，默认今天' },
-        issues: {
-          type: 'array',
-          description: '完整辩论卷宗数组：[{title, hook, category, controversy_score, heat_score, pro_pct, signal_ids:[number], platforms:[string], background, debate_motion, pro_case:{stance, arguments:[{point,reasoning,premise}], voices:[{platform,author,quote,url}]}, con_case:{...}, cross_exam:[{round_title,challenge,rebuttal}], third_view, creator_kit:{opening_script, angles:[string], quote}}]',
-          items: { type: 'object' },
-        },
-        issue_points: {
-          type: 'array',
-          description: '今日全网锋面速览（3句）',
-          items: { type: 'string' },
-        },
-        signal_ids_processed: {
-          type: 'array',
-          description: '可选：本轮已审阅过（含被过滤掉）的所有原始信号 ID 列表',
-          items: { type: 'number' },
-        },
-      },
-    },
-  },
   {
     name: 'get_daily_front',
     title: '读取锋面日报',
@@ -238,7 +144,7 @@ const TOOLS = [
       properties: {
         day: { type: 'string', description: '日期 YYYY-MM-DD，留空默认最新一期' },
         group: { type: 'string', enum: ['', 'tech', 'invest', 'biz', 'culture', 'zh'], description: '按分组筛选' },
-        lane: { type: 'string', enum: ['', 'list', 'web'], description: '按来源筛选：list 名单 / web 全网' },
+        lane: { type: 'string', enum: ['', 'list', 'web', 'multi'], description: '按来源筛选：list X名单 / web X全网 / multi 多源热点' },
         limit: { type: 'number', description: '返回条数上限，默认 25' },
       },
     },
@@ -278,6 +184,18 @@ const TOOLS = [
       properties: {
         day: { type: 'string', description: '目标日期 YYYY-MM-DD，默认今天' },
         lane: { type: 'string', enum: ['both', 'list', 'web'], description: '抓取线路，默认 both' },
+        run_llm: { type: 'boolean', description: '若配置了 DeepSeek Key，是否自动执行 AI 筛选和深读（默认 false，交由当前对话模型处理）' },
+      },
+    },
+  },
+  {
+    name: 'fetch_multi_source_candidates',
+    title: '采集全网多源热点候选（免付费 API）',
+    description: '在 X 之外补充采集知乎热榜、微博热搜、B站热门、虎扑/豆瓣、Hacker News、Reddit 与全球主流新闻/自定义 RSS 的最新高热事件、新闻与讨论，直接写入锋面候选队列，走同一套争议度筛选、深读与瑞士风海报模板。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        day: { type: 'string', description: '目标日期 YYYY-MM-DD，默认今天' },
         run_llm: { type: 'boolean', description: '若配置了 DeepSeek Key，是否自动执行 AI 筛选和深读（默认 false，交由当前对话模型处理）' },
       },
     },
@@ -336,13 +254,12 @@ const TOOLS = [
   {
     name: 'save_creator_note',
     title: '存为选题或闪念',
-    description: '将指定锋面观点（item_id）或全网争议议题卷宗（issue_id）存入本地「选题池」(topic) 或「闪念库」(memo)，同时导出为 Markdown 文件归档。',
+    description: '将指定锋面观点存入本地「选题池」(topic) 或「闪念库」(memo)，同时导出为 Markdown 文件归档。',
     inputSchema: {
       type: 'object',
-      required: ['kind'],
+      required: ['item_id', 'kind'],
       properties: {
-        item_id: { type: 'number', description: 'X 观点卡片 ID（与 issue_id 二选一）' },
-        issue_id: { type: 'number', description: '全网争议议题 ID（与 item_id 二选一）' },
+        item_id: { type: 'number', description: '观点卡片 ID' },
         kind: { type: 'string', enum: ['topic', 'memo'], description: 'topic=存为选题，memo=存闪念' },
         custom_note: { type: 'string', description: '可选：补充你的想法或切入笔记' },
       },
@@ -380,30 +297,7 @@ const TOOLS = [
   {
     name: 'app_load_day',
     description: 'App internal: load daily data',
-    inputSchema: { type: 'object', properties: { day: { type: 'string' }, view: { type: 'string' } } },
-    _meta: APP_ONLY_META,
-  },
-  {
-    name: 'app_fetch_multi_source',
-    description: 'App internal: fetch multi-source hot signals and optionally run auto debate dossier LLM',
-    inputSchema: {
-      type: 'object',
-      properties: { day: { type: 'string' }, run_llm: { type: 'boolean' }, max_issues: { type: 'number' } },
-    },
-    _meta: APP_ONLY_META,
-  },
-  {
-    name: 'app_issue_action',
-    description: 'App internal: save debate issue as topic/memo or hide/unhide',
-    inputSchema: {
-      type: 'object',
-      required: ['id', 'action'],
-      properties: {
-        id: { type: 'number' },
-        action: { type: 'string', enum: ['topic', 'memo', 'hide', 'unhide'] },
-        custom_note: { type: 'string' },
-      },
-    },
+    inputSchema: { type: 'object', properties: { day: { type: 'string' } } },
     _meta: APP_ONLY_META,
   },
   {
@@ -465,6 +359,15 @@ const TOOLS = [
   {
     name: 'app_run_fetch',
     description: 'App internal: fetch fresh X posts via twitterapi.io',
+    inputSchema: {
+      type: 'object',
+      properties: { day: { type: 'string' }, run_llm: { type: 'boolean' } },
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_run_fetch_multi',
+    description: 'App internal: fetch multi-source hot signals (Zhihu/Weibo/Bilibili/HN/Reddit/RSS) into items queue',
     inputSchema: {
       type: 'object',
       properties: { day: { type: 'string' }, run_llm: { type: 'boolean' } },
@@ -567,85 +470,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
   try {
     switch (name) {
       case 'open_opinion_front': {
-        const payload = buildDayPayload(args.day || '', args.view || 'issues');
+        const payload = buildDayPayload(args.day || '', args.view || 'home');
         return okResult(summarizeDayForModel(payload), payload);
-      }
-
-      case 'fetch_multi_source': {
-        const day = args.day || todayStr();
-        const res = await fetchMultiSourceSignals(db, { day });
-        let llm = null;
-        if (args.run_llm && db.getConfig().deepseek_key) {
-          llm = await runAutoIssuePipeline(db, day, { maxIssues: Number(args.max_issues || 6) });
-        }
-        const rep = Object.entries(res.report)
-          .map(([k, v]) => `${k}: ${v.ok ? `${v.count}条` : `失败(${v.error})`}`)
-          .join('｜');
-        const msg = llm
-          ? `全网多源采集并自动生成辩论卷宗完成（${day}）：采集 ${res.fetched} 条信号（${rep}），产出 ${llm.issues} 份全网争议辩论卷宗。`
-          : `全网多源采集完成（${day}）：共入库 ${res.fetched} 条信号（${rep}），当前待聚类深读 ${res.counts.signals_pending} 条。请调用 get_pending_signals 进行跨平台聚类与「辩论交锋风」深度梳理。`;
-        return okResult(msg, { ...res, llm });
-      }
-
-      case 'get_daily_issues': {
-        const payload = buildDayPayload(args.day || '', 'issues');
-        let list = (payload.issues || []).filter((i) => !i.hidden);
-        if (args.category) list = list.filter((i) => i.category === args.category);
-        list = list.slice(0, Number(args.limit || 15));
-
-        const lines = [
-          `# 锋面 2.0 · 全网争议榜 · ${payload.day}`,
-          `监测信号 ${payload.signalCounts?.signals_total || 0} 条 → 深度争议议题 ${list.length} 份`,
-        ];
-        if (payload.dayRow?.issue_points?.length) {
-          lines.push('\n## 今日全网锋面速览');
-          payload.dayRow.issue_points.forEach((p, idx) => lines.push(`${idx + 1}. ${p}`));
-        }
-        for (const iss of list) {
-          lines.push(
-            `\n---\n### [#${iss.id}] [争议度 ${iss.controversy_score} · 热度 ${iss.heat_score} · ${iss.category_label}] ${iss.title}\n` +
-            `> ${iss.hook}\n` +
-            `- **覆盖平台**：${iss.platforms.join(' / ') || '全网'} ｜ **立场分布**：正方 ${iss.pro_pct}% / 反方 ${100 - iss.pro_pct}%\n` +
-            `- **核心辩题**：**${iss.debate_motion}**\n` +
-            `- **事件脉络**：${iss.background}\n` +
-            `- **正方立场**：${iss.pro_case.stance}\n` +
-            iss.pro_case.arguments.map((a) => `  - **${a.point}**：${a.reasoning}`).join('\n') + '\n' +
-            `- **反方立场**：${iss.con_case.stance}\n` +
-            iss.con_case.arguments.map((a) => `  - **${a.point}**：${a.reasoning}`).join('\n') + '\n' +
-            (iss.cross_exam.length
-              ? `- **回合交锋**：\n` + iss.cross_exam.map((r) => `  - **${r.round_title}**：质询「${r.challenge}」→ 反击「${r.rebuttal}」`).join('\n') + '\n'
-              : '') +
-            (iss.third_view ? `- **第三视角**：${iss.third_view}\n` : '') +
-            (iss.creator_kit?.quote ? `- **金句**：「${iss.creator_kit.quote}」` : '')
-          );
-        }
-        return okResult(lines.join('\n'), { day: payload.day, dayRow: payload.dayRow, issues: list });
-      }
-
-      case 'get_pending_signals': {
-        const day = args.day || todayStr();
-        const signals = getPendingSignalsForAI(db, {
-          day,
-          limit: Number(args.limit || 75),
-          includeClustered: Boolean(args.include_clustered),
-        });
-        return okResult(
-          JSON.stringify({ day, count: signals.length, signals }, null, 2),
-          { day, count: signals.length, signals }
-        );
-      }
-
-      case 'submit_issue_dossiers': {
-        const day = args.day || todayStr();
-        const res = applyIssueDossiers(db, day, {
-          issues: args.issues || [],
-          issue_points: args.issue_points,
-          signal_ids_processed: args.signal_ids_processed || [],
-        });
-        return okResult(
-          `已写回 ${res.saved} 份全网争议辩论卷宗（${day}，当日共 ${res.total_issues} 份议题）。可调用 open_opinion_front 展开交互面板查看。`,
-          res
-        );
       }
 
       case 'get_daily_front': {
@@ -686,25 +512,12 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'search_opinions': {
-        const q = args.query || '';
-        const days = Number(args.days || 30);
-        const issues = db.searchIssues(q, days, 15);
-        const items = db.searchItems(q, days, 20);
-        if (!issues.length && !items.length) {
-          return okResult(`最近 ${days} 天未找到包含「${q}」的全网争议议题或 X 观点。`, { issues: [], items: [] });
-        }
-        const parts = [];
-        if (issues.length) {
-          parts.push(`找到 ${issues.length} 份全网争议议题：\n` + issues.map(
-            (iss) => `- [${iss.day} · 争议度 ${iss.controversy_score} · 议题#${iss.id}] ${iss.title}｜辩题：${iss.debate_motion}`
-          ).join('\n'));
-        }
-        if (items.length) {
-          parts.push(`找到 ${items.length} 条 X 观点：\n` + items.map(
-            (it) => `- [${it.day} · 争议度 ${it.score} · #${it.id}] @${it.author}：「${it.claim_zh}」${it.crux ? `｜焦点：${it.crux}` : ''}｜${it.url}`
-          ).join('\n'));
-        }
-        return okResult(parts.join('\n\n'), { issues, items });
+        const items = db.searchItems(args.query || '', Number(args.days || 30), 25);
+        if (!items.length) return okResult(`最近 ${args.days || 30} 天未找到包含「${args.query}」的锋面观点。`, { items: [] });
+        const txt = items
+          .map((it) => `- [${it.day} · 争议度 ${it.score} · #${it.id}] @${it.author}：「${it.claim_zh}」${it.crux ? `｜焦点：${it.crux}` : ''}｜${it.url}`)
+          .join('\n');
+        return okResult(`找到 ${items.length} 条相关观点：\n${txt}`, { items });
       }
 
       case 'sync_from_live_site': {
@@ -727,6 +540,23 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const msg = llm
           ? `抓取并自动分析完成（${day}）：抓到 ${fetched.fetched} 条，筛出观点 ${llm.opinions} 条，深读 ${llm.deepRead} 条。`
           : `抓取并打分完成（${day}）：共抓到 ${fetched.fetched} 条（全网线 ${fetched.webFetched} 条），当前待筛原帖 ${fetched.pending.raw_pending} 条、待深读 ${fetched.pending.deep_pending} 条。可调用 get_pending_for_ai 由当前模型直接筛选和深读。`;
+        return okResult(msg, { ...fetched, llm });
+      }
+
+      case 'fetch_multi_source_candidates': {
+        const day = args.day || todayStr();
+        const fetched = await fetchMultiSourceCandidates(db, { day });
+        let llm = null;
+        if (args.run_llm && db.getConfig().deepseek_key) {
+          llm = await runAutoLLM(db, day);
+        }
+        const rep = Object.entries(fetched.report || {})
+          .filter(([k]) => k !== 'x')
+          .map(([k, v]) => `${k}:${v.count}`)
+          .join('｜');
+        const msg = llm
+          ? `多源采集并自动分析完成（${day}）：入库 ${fetched.fetched} 条（${rep}），筛出观点 ${llm.opinions} 条，深读 ${llm.deepRead} 条。`
+          : `多源采集完成（${day}）：入库 ${fetched.fetched} 条候选（${rep}），当前待筛 ${fetched.pending.raw_pending} 条、待深读 ${fetched.pending.deep_pending} 条。可调用 get_pending_for_ai 由当前模型直接筛选与深读。`;
         return okResult(msg, { ...fetched, llm });
       }
 
@@ -779,9 +609,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'save_creator_note': {
-        const res = args.issue_id
-          ? db.saveIssueNote(args.issue_id, args.kind, args.custom_note || '')
-          : db.saveCreatorNote(args.item_id, args.kind, args.custom_note || '');
+        const res = db.saveCreatorNote(args.item_id, args.kind, args.custom_note || '');
         const label = args.kind === 'topic' ? '选题池' : '闪念库';
         return okResult(`已存入本地${label}并导出 Markdown：${res.md_path}`, res);
       }
@@ -790,7 +618,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const notes = db.listCreatorNotes(args.kind || '', Number(args.limit || 30));
         if (!notes.length) return okResult('本地选题池与闪念库目前为空。', { notes: [] });
         const txt = notes
-          .map((n) => `- [${n.kind === 'topic' ? '选题' : '闪念'} · ${n.day} · 争议度 ${n.score}] ${n.author}：${n.title}（${n.md_path}）`)
+          .map((n) => `- [${n.kind === 'topic' ? '选题' : '闪念'} · ${n.day} · 争议度 ${n.score}] @${n.author}：${n.title}（${n.md_path}）`)
           .join('\n');
         return okResult(`共 ${notes.length} 条归档：\n${txt}`, { notes });
       }
@@ -809,36 +637,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
       /* -------------------- App-Only Handlers -------------------- */
       case 'app_load_day': {
-        const payload = buildDayPayload(args.day || '', args.view || 'issues');
+        const payload = buildDayPayload(args.day || '', 'home');
         return okResult('ok', payload);
-      }
-
-      case 'app_fetch_multi_source': {
-        const day = args.day || todayStr();
-        const fetched = await fetchMultiSourceSignals(db, { day });
-        let llm = null;
-        if (args.run_llm && db.getConfig().deepseek_key) {
-          llm = await runAutoIssuePipeline(db, day, { maxIssues: Number(args.max_issues || 6) });
-        }
-        const payload = buildDayPayload(day, 'issues');
-        const msg = llm
-          ? `全网采集并生成 ${llm.issues} 份辩论交锋卷宗`
-          : `全网采集 ${fetched.fetched} 条多源信号，点击「让 Antigravity 梳理辩论卷宗」即可零成本生成`;
-        return okResult(msg, { ok: true, msg, fetched, llm, payload });
-      }
-
-      case 'app_issue_action': {
-        if (args.action === 'topic' || args.action === 'memo') {
-          const res = db.saveIssueNote(args.id, args.action, args.custom_note || '');
-          const label = args.action === 'topic' ? '已将辩论卷宗存进选题池并导出 Markdown' : '已存成闪念（#锋面）并导出 Markdown';
-          return okResult(label, { ok: true, msg: label, ...res, vaultCounts: db.getVaultCounts() });
-        }
-        if (args.action === 'hide' || args.action === 'unhide') {
-          db.toggleHideIssue(args.id, args.action === 'hide');
-          const msg = args.action === 'hide' ? '已折叠该争议议题' : '已恢复显示';
-          return okResult(msg, { ok: true, msg, hidden: args.action === 'hide' ? 1 : 0 });
-        }
-        throw new Error('未知操作');
       }
 
       case 'app_item_action': {
@@ -926,7 +726,21 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
         const payload = buildDayPayload(day, 'home');
         const msg = llm
           ? `抓取并 AI 深读完成：共 ${llm.opinions} 条观点`
-          : `已抓取 ${fetched.fetched} 条候选（待筛 ${fetched.pending.raw_pending} 条），点击「让 Antigravity 筛选深读」即可完成分析`;
+          : `已抓取 ${fetched.fetched} 条候选（待筛 ${fetched.pending.raw_pending} 条），点击「让 Antigravity 筛选与深读」即可完成分析`;
+        return okResult(msg, { ok: true, msg, fetched, llm, payload });
+      }
+
+      case 'app_run_fetch_multi': {
+        const day = args.day || todayStr();
+        const fetched = await fetchMultiSourceCandidates(db, { day });
+        let llm = null;
+        if (args.run_llm && db.getConfig().deepseek_key) {
+          llm = await runAutoLLM(db, day);
+        }
+        const payload = buildDayPayload(day, 'home');
+        const msg = llm
+          ? `多源采集并深读完成：共 ${llm.opinions} 条高争议内容`
+          : `已采集 ${fetched.fetched} 条多源热点（待筛 ${fetched.pending.raw_pending} 条），点击「让 Antigravity 筛选与深读」即可完成分析`;
         return okResult(msg, { ok: true, msg, fetched, llm, payload });
       }
 
