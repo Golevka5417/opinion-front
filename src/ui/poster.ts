@@ -148,6 +148,48 @@ export function buildPosterDraftFromItem(item: any, settings: any): PosterDraft 
   };
 }
 
+export function buildPosterDraftFromIssue(issue: any, settings: any): PosterDraft {
+  const seq = Number(settings?.poster_issue_seq) > 0 ? Number(settings.poster_issue_seq) : 1;
+  const issueNo = `NO.${String(seq).padStart(3, '0')}`;
+  const brand = cleanText(settings?.poster_brand) || '科技漫游Gavin.MindIO';
+  const day = String(issue.day || '').replace(/-/g, '.');
+  const platforms = Array.isArray(issue.platforms) ? issue.platforms.slice(0, 3).join(' · ') : '全网热议';
+  const proArgs = Array.isArray(issue.pro_case?.arguments) ? issue.pro_case.arguments : [];
+  const conArgs = Array.isArray(issue.con_case?.arguments) ? issue.con_case.arguments : [];
+
+  const toPoints = (args: any[], fallback: string, fbKey: string): PosterPoint[] => {
+    const out = args
+      .filter((a) => a && (a.point || a.reasoning))
+      .slice(0, 3)
+      .map((a) => ({
+        k: cleanText(a.point) || fbKey,
+        t: cleanText(a.reasoning).slice(0, 48),
+      }));
+    if (!out.length && cleanText(fallback)) out.push({ k: fbKey, t: cleanText(fallback).slice(0, 48) });
+    return out;
+  };
+
+  return {
+    itemId: Number(issue.id) || 0,
+    day: day || '2026.11.29',
+    issueNo,
+    brand,
+    topic: cleanText(issue.category_label) || '全网争议',
+    authorHandle: platforms,
+    authorName: '全网热议',
+    replies: `热度 ${Number(issue.heat_score || 0)}`,
+    score: Number(issue.controversy_score) || 0,
+    claim: cleanText(issue.creator_kit?.quote || issue.title),
+    explanation: cleanText(issue.hook || issue.background).slice(0, 118),
+    crux: cleanText(issue.debate_motion || issue.title),
+    proPct: Math.max(0, Math.min(100, Number(issue.pro_pct ?? 50))),
+    proPoints: toPoints(proArgs, issue.pro_case?.stance || '', '正方立论'),
+    conPoints: toPoints(conArgs, issue.con_case?.stance || '', '反方立论'),
+    density: 'standard',
+    accent: 'swiss-red',
+  };
+}
+
 export function serializePointsText(points: PosterPoint[]): string {
   return points
     .filter((p) => p.k || p.t)

@@ -5,7 +5,8 @@
   "type": "module",
   "description": "锋面 · 每日观点 (Opinion Front) Antigravity MCP App plugin",
   "scripts": {
-    "build:ui": "node scripts/build-ui.mjs"
+    "build:ui": "node scripts/build-ui.mjs",
+    "build:web": "node scripts/export-web.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

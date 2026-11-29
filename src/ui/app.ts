@@ -4,6 +4,7 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import {
+  buildPosterDraftFromIssue,
   buildPosterDraftFromItem,
   buildSocialCaption,
   parsePointsText,
@@ -14,7 +15,7 @@ import {
   serializePointsText,
 } from './poster';
 
-type ViewMode = 'home' | 'accounts' | 'vault' | 'settings';
+type ViewMode = 'issues' | 'home' | 'accounts' | 'vault' | 'settings';
 
 interface State {
   view: ViewMode;
@@ -23,18 +24,25 @@ interface State {
   days: string[];
   dayRow: any;
   items: any[];
+  issues: any[];
   pending: { raw_pending: number; deep_pending: number; deep_done: number };
+  signalCounts: { signals_total: number; signals_pending: number; signals_clustered: number };
   groups: Record<string, string>;
+  issueCategories: Record<string, string>;
   vaultCounts: { topics: number; memos: number };
   accountsCount: number;
   settings: any;
-  // UI filters
+  // UI filters (X opinions)
   grp: string;
   lane: string;
   unused: boolean;
   topic: string;
   sort: 'score' | 'heat';
   openIds: Set<number>;
+  // UI filters (Global Issues 2.0)
+  issueCat: string;
+  issueSort: 'controversy' | 'heat';
+  openIssueIds: Set<number>;
   // Accounts view
   accounts: any[];
   suggestions: any[];
@@ -56,19 +64,28 @@ interface State {
 }
 
 const state: State = {
-  view: 'home',
+  view: 'issues',
   today: '',
   day: '',
   days: [],
   dayRow: null,
   items: [],
+  issues: [],
   pending: { raw_pending: 0, deep_pending: 0, deep_done: 0 },
+  signalCounts: { signals_total: 0, signals_pending: 0, signals_clustered: 0 },
   groups: {
     tech: '科技/AI',
     invest: '创业投资',
     biz: '商业营销',
     culture: '社会文化',
     zh: '中文圈',
+  },
+  issueCategories: {
+    tech: '科技/AI',
+    biz: '商业/经济',
+    society: '社会/文化',
+    policy: '公共/国际',
+    life: '职场/生活',
   },
   vaultCounts: { topics: 0, memos: 0 },
   accountsCount: 0,
@@ -79,6 +96,9 @@ const state: State = {
   topic: '',
   sort: 'score',
   openIds: new Set<number>(),
+  issueCat: '',
+  issueSort: 'controversy',
+  openIssueIds: new Set<number>(),
   accounts: [],
   suggestions: [],
   accountTab: 'tech',
@@ -95,7 +115,7 @@ const state: State = {
   posterLastResult: null,
 };
 
-const app = new App({ name: 'Opinion Front', version: '1.0.0' }, {});
+const app = new App({ name: 'Opinion Front', version: '2.0.0' }, {});
 const rootEl = document.getElementById('app')!;
 const toastEl = document.getElementById('frToast')!;
 let toastTimer: number | undefined;
@@ -156,8 +176,14 @@ function applyPayload(p: any) {
     state.items = p.items;
     state.openIds = new Set<number>(p.items.slice(0, 3).map((i: any) => i.id));
   }
+  if (Array.isArray(p.issues)) {
+    state.issues = p.issues;
+    state.openIssueIds = new Set<number>(p.issues.slice(0, 2).map((i: any) => i.id));
+  }
   if (p.pending) state.pending = p.pending;
+  if (p.signalCounts) state.signalCounts = p.signalCounts;
   if (p.groups) state.groups = p.groups;
+  if (p.issueCategories) state.issueCategories = p.issueCategories;
   if (p.vaultCounts) state.vaultCounts = p.vaultCounts;
   if (typeof p.accountsCount === 'number') state.accountsCount = p.accountsCount;
   if (p.settings) state.settings = p.settings;
@@ -210,22 +236,246 @@ async function attachContext(text: string) {
 
 function renderHeader(): string {
   const vTotal = state.vaultCounts.topics + state.vaultCounts.memos;
+  const visibleIssues = state.issues.filter((i) => !i.hidden).length;
   return `
     <header class="fr-blk fr-hero">
       <div class="fr-hero-top">
         <div>
-          <div class="fr-eyebrow">ANTIGRAVITY · OBSERVATORY · GAVINMIND.COM/FRONT</div>
+          <div class="fr-eyebrow">ANTIGRAVITY · GLOBAL CONTROVERSY RADAR · V2.0</div>
           <h1>锋面<small>OPINION FRONT</small></h1>
         </div>
         <nav class="fr-nav" aria-label="视图切换">
-          <button class="fr-navbtn${state.view === 'home' ? ' on' : ''}" data-nav="home">每日观点</button>
+          <button class="fr-navbtn${state.view === 'issues' ? ' on' : ''}" data-nav="issues">全网争议榜 ${visibleIssues ? `<span class="fr-badge">${visibleIssues}</span>` : ''}</button>
+          <button class="fr-navbtn${state.view === 'home' ? ' on' : ''}" data-nav="home">X 观点流</button>
           <button class="fr-navbtn${state.view === 'accounts' ? ' on' : ''}" data-nav="accounts">关注名单 <span class="fr-badge">${state.accountsCount}</span></button>
           <button class="fr-navbtn${state.view === 'vault' ? ' on' : ''}" data-nav="vault">选题/闪念 <span class="fr-badge">${vTotal}</span></button>
           <button class="fr-navbtn${state.view === 'settings' ? ' on' : ''}" data-nav="settings">引擎设置</button>
         </nav>
       </div>
-      <p>冷暖气团撞在一起的地方，天气变化最剧烈。每天从 X 捞出争议最大的观点：只要观点不要新闻，按争议度排序，配中文翻译、争议焦点、正反核心论点与 Antigravity 创作联动。</p>
+      <p>冷暖气团撞在一起的地方，天气变化最剧烈。每天全网监测中英文最高热度事件、新闻与观点，以争议程度为收录标准，跨平台聚合成「辩论交锋卷宗」——完整立论、回合质询、第三视角与创作弹药一步到位。</p>
     </header>
+  `;
+}
+
+function renderIssueCard(iss: any): string {
+  const isOpen = state.openIssueIds.has(iss.id);
+  const pp = Number(iss.pro_pct ?? 50);
+  const cp = 100 - pp;
+  const savedTopic = (Number(iss.saved) & 1) !== 0;
+  const savedMemo = (Number(iss.saved) & 2) !== 0;
+  const platforms: string[] = Array.isArray(iss.platforms) ? iss.platforms : [];
+
+  const renderDebateSide = (side: 'pro' | 'con', label: string, data: any) => {
+    const args = Array.isArray(data?.arguments) ? data.arguments : [];
+    const voices = Array.isArray(data?.voices) ? data.voices : [];
+    return `
+      <div class="fr-camp fr-dcamp ${side}">
+        <h4>${esc(label)}</h4>
+        ${data?.stance ? `<div class="fr-dstance">${esc(data.stance)}</div>` : ''}
+        <ol class="fr-dargs">
+          ${args.map((a: any) => `
+            <li>
+              <div class="fr-darg-pt"><b>${esc(a.point || '')}</b></div>
+              <p class="fr-darg-rs">${esc(a.reasoning || '')}</p>
+              ${a.premise ? `<div class="fr-darg-pr"><span>隐含前提</span>${esc(a.premise)}</div>` : ''}
+            </li>
+          `).join('')}
+        </ol>
+        ${voices.length ? `
+          <div class="fr-dvoices">
+            ${voices.map((v: any) => `
+              <div class="fr-voice">
+                <b>[${esc(v.platform || '全网')} · ${esc(v.author || '热评')}]</b>
+                “${esc(v.quote || '')}”
+                ${v.url ? ` <button class="fr-link-inline" data-open-url="${esc(v.url)}">原链 ↗</button>` : ''}
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+      </div>
+    `;
+  };
+
+  const crossExamHtml = Array.isArray(iss.cross_exam) && iss.cross_exam.length
+    ? `
+      <div class="fr-cross">
+        <div class="fr-dsec-hd"><span>CROSS-EXAMINATION</span>回合式互相质询</div>
+        <div class="fr-cross-list">
+          ${iss.cross_exam.map((r: any, idx: number) => `
+            <div class="fr-cross-round">
+              <div class="fr-cross-title">ROUND ${idx + 1} · ${esc(r.round_title || '核心交锋')}</div>
+              <div class="fr-cross-q"><b>质询</b><p>${esc(r.challenge || '')}</p></div>
+              <div class="fr-cross-a"><b>反击</b><p>${esc(r.rebuttal || '')}</p></div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `
+    : '';
+
+  const thirdViewHtml = iss.third_view
+    ? `
+      <div class="fr-third">
+        <div class="fr-dsec-hd"><span>THIRD PERSPECTIVE</span>第三视角 · 破局洞察</div>
+        <p>${esc(iss.third_view)}</p>
+      </div>
+    `
+    : '';
+
+  const kit = iss.creator_kit || {};
+  const kitHtml = (kit.opening_script || (kit.angles && kit.angles.length) || kit.quote)
+    ? `
+      <div class="fr-angle">
+        <h4>创作者弹药库</h4>
+        ${kit.opening_script ? `<div class="fr-dopen"><b>开场白参考：</b>${esc(kit.opening_script)}</div>` : ''}
+        ${Array.isArray(kit.angles) && kit.angles.length
+          ? `<ul>${kit.angles.map((a: string) => `<li>${esc(a)}</li>`).join('')}${kit.quote ? `<li>传播金句：「${esc(kit.quote)}」</li>` : ''}</ul>`
+          : (kit.quote ? `<ul><li>传播金句：「${esc(kit.quote)}」</li></ul>` : '')}
+      </div>
+    `
+    : '';
+
+  const sourcesHtml = Array.isArray(iss.sources) && iss.sources.length
+    ? `
+      <div class="fr-dsources">
+        <span class="fr-dsources-lbl">聚合信源 (${iss.sources.length})：</span>
+        ${iss.sources.slice(0, 6).map((s: any) => `
+          <button class="fr-src-chip" data-open-url="${esc(s.url || '')}">[${esc(s.platform || '源')}] ${esc(String(s.title || s.source_name || '').slice(0, 28))} ↗</button>
+        `).join('')}
+      </div>
+    `
+    : '';
+
+  return `
+    <article class="fr-op fr-issue${isOpen ? ' is-open' : ''}${iss.hidden ? ' is-hidden' : ''}" data-issue-id="${iss.id}">
+      <div class="fr-score${iss.controversy_score < 85 ? ' w' : ''}">
+        <b>${iss.controversy_score}</b>
+        <span>争议度</span>
+        <em class="fr-heat-mini">热 ${iss.heat_score}</em>
+      </div>
+      <div class="fr-opb">
+        <div class="fr-who">
+          <span class="fr-pill cold">${esc(iss.category_label || '热点')}</span>
+          ${platforms.map((pl) => `<span class="fr-pill g">${esc(pl)}</span>`).join('')}
+          ${iss.hidden ? '<span class="fr-pill hot">已折叠</span>' : ''}
+        </div>
+        <h3 class="fr-issue-title">${esc(iss.title)}</h3>
+        ${iss.hook ? `<div class="fr-issue-hook">${esc(iss.hook)}</div>` : ''}
+        ${iss.debate_motion ? `
+          <div class="fr-crux-q fr-crux-q--motion">
+            <span>核心辩题</span>${esc(iss.debate_motion)}
+            <em>正方 ${pp}% · 反方 ${cp}%</em>
+          </div>
+        ` : ''}
+
+        <div class="fr-more fr-dossier">
+          ${iss.background ? `
+            <div class="fr-dctx">
+              <div class="fr-dsec-hd"><span>CONTEXT</span>完整事件脉络</div>
+              <p>${esc(iss.background)}</p>
+            </div>
+          ` : ''}
+
+          <div class="fr-crux">
+            <div class="fr-crux-bar"><em style="width:${pp}%"></em><b>正方 ${pp}%</b><i>反方 ${cp}%</i></div>
+            <div class="fr-camps fr-camps--debate">
+              ${renderDebateSide('pro', '正方完整立论', iss.pro_case)}
+              ${renderDebateSide('con', '反方完整立论', iss.con_case)}
+            </div>
+          </div>
+
+          ${crossExamHtml}
+          ${thirdViewHtml}
+          ${kitHtml}
+          ${sourcesHtml}
+        </div>
+
+        <div class="fr-acts">
+          <button class="fr-act" data-issue-toggle="${iss.id}">${isOpen ? '收起辩论卷宗' : '展开完整辩论卷宗'}</button>
+          <button class="fr-act${savedTopic ? ' done' : ''}" data-issue-act="topic" data-id="${iss.id}">${savedTopic ? '✓ 已存选题' : '存为选题'}</button>
+          <button class="fr-act${savedMemo ? ' done' : ''}" data-issue-act="memo" data-id="${iss.id}">${savedMemo ? '✓ 已存闪念' : '存闪念'}</button>
+          <button class="fr-act poster" data-issue-poster="${iss.id}">生成海报</button>
+          <button class="fr-act ai" data-issue-ask="${iss.id}">${state.canMessage ? '问 AI 深挖' : '复制深挖提示'}</button>
+          <button class="fr-act hot" data-issue-act="${iss.hidden ? 'unhide' : 'hide'}" data-id="${iss.id}">${iss.hidden ? '恢复显示' : '不感兴趣'}</button>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+function renderIssues(): string {
+  const sc = state.signalCounts || { signals_total: 0, signals_pending: 0, signals_clustered: 0 };
+  const visible = state.issues.filter((i) => !i.hidden);
+  let filtered = visible.filter((i) => !state.issueCat || i.category === state.issueCat);
+  filtered = [...filtered].sort((a, b) =>
+    state.issueSort === 'heat'
+      ? (b.heat_score - a.heat_score) || (b.controversy_score - a.controversy_score)
+      : (b.controversy_score - a.controversy_score) || (b.heat_score - a.heat_score)
+  );
+
+  const issuePoints: string[] = Array.isArray(state.dayRow?.issue_points) ? state.dayRow.issue_points : [];
+  const days = state.days.slice(0, 7);
+
+  return `
+    <section class="fr-blk">
+      <div class="fr-sbody">
+        <div class="fr-top">
+          <div>
+            <h2>${esc(fmtDateTitle(state.day))} · 全网争议榜</h2>
+            <div class="fr-meta">
+              ${sc.signals_total
+                ? `已监测多源信号 ${sc.signals_total} 条 → 精选争议议题 ${visible.length} 份`
+                : '尚未采集今日全网热点，点击右侧「采集全网热点」即可免费拉取知乎/微博/B站/HN/Reddit/主流新闻与 X 信号'}
+            </div>
+          </div>
+          <div class="fr-top-actions">
+            <button class="fr-act main" data-action="fetch_multi" ${state.busyMsg ? 'disabled' : ''}>采集全网热点</button>
+            ${sc.signals_pending > 0
+              ? `<button class="fr-act ai" data-action="ai_cluster_issues" ${state.busyMsg ? 'disabled' : ''}>让 Antigravity 梳理辩论卷宗（${sc.signals_pending} 条信号）</button>`
+              : ''}
+          </div>
+        </div>
+
+        ${state.busyMsg ? `<div class="fr-banner">⏳ ${esc(state.busyMsg)}</div>` : ''}
+
+        ${days.length > 0 ? `
+          <div class="fr-days">
+            ${days.map((d) => `<button class="fr-day${d === state.day ? ' on' : ''}" data-day="${esc(d)}">${esc(d.slice(5))}</button>`).join('')}
+            <input type="date" id="frCal" class="fr-cal" value="${esc(state.day)}" max="${esc(state.today)}" />
+          </div>
+        ` : ''}
+
+        ${issuePoints.length > 0 ? `
+          <div class="fr-brief fr-brief--single">
+            <div class="fr-b1">
+              <h3>今日全网锋面速览</h3>
+              <ol>${issuePoints.map((p) => `<li>${esc(p)}</li>`).join('')}</ol>
+            </div>
+          </div>
+        ` : ''}
+
+        <div class="fr-filters">
+          <button class="fr-fbtn${state.issueCat === '' ? ' on' : ''}" data-icat="">全部 ${visible.length}</button>
+          ${Object.entries(state.issueCategories).map(([k, v]) => {
+            const cnt = visible.filter((i) => i.category === k).length;
+            return `<button class="fr-fbtn${state.issueCat === k ? ' on' : ''}" data-icat="${k}">${esc(v)} ${cnt}</button>`;
+          }).join('')}
+          <div class="fr-sort">
+            <button class="fr-fbtn${state.issueSort === 'controversy' ? ' on' : ''}" data-isort="controversy">按争议度</button>
+            <button class="fr-fbtn${state.issueSort === 'heat' ? ' on' : ''}" data-isort="heat">按全网热度</button>
+          </div>
+        </div>
+
+        ${filtered.length === 0
+          ? `<div class="fr-empty">
+              <b>${sc.signals_pending > 0 ? `已入库 ${sc.signals_pending} 条多源热点信号，等待梳理` : '今日全网争议榜暂无卷宗'}</b>
+              <span>${sc.signals_pending > 0
+                ? '点击上方「让 Antigravity 梳理辩论卷宗」，即可用当前对话模型零成本聚类筛选并生成完整辩论交锋卷宗。'
+                : '点击「采集全网热点」，一键拉取中英文全网热榜与社区讨论（零额外付费 API）。'}</span>
+            </div>`
+          : `<div class="fr-cards">${filtered.map(renderIssueCard).join('')}</div>`}
+      </div>
+    </section>
   `;
 }
 
@@ -590,14 +840,29 @@ function renderSettings(): string {
 
         <form class="fr-form" id="frSettingsForm">
           <div class="fr-field">
+            <label>全网多源监测信源开关（免费公开接口为主，可按需勾选）</label>
+            <div class="fr-src-grid">
+              <label class="fr-src-opt"><input type="checkbox" id="cfgSrcCnHot" ${s.enabled_sources?.cn_hot !== false ? 'checked' : ''} /> 中文热榜（知乎/微博/B站/虎扑/豆瓣）</label>
+              <label class="fr-src-opt"><input type="checkbox" id="cfgSrcHn" ${s.enabled_sources?.hn !== false ? 'checked' : ''} /> Hacker News 科技社区</label>
+              <label class="fr-src-opt"><input type="checkbox" id="cfgSrcReddit" ${s.enabled_sources?.reddit !== false ? 'checked' : ''} /> Reddit 高讨论版块</label>
+              <label class="fr-src-opt"><input type="checkbox" id="cfgSrcNews" ${s.enabled_sources?.news_rss !== false ? 'checked' : ''} /> 全球主流新闻 & 自定义 RSS</label>
+              <label class="fr-src-opt"><input type="checkbox" id="cfgSrcX" ${s.enabled_sources?.x !== false ? 'checked' : ''} /> X 平台观点（复用已抓/同步数据）</label>
+            </div>
+          </div>
+          <div class="fr-field">
+            <label>自定义 RSS / Substack 订阅源（每行一条，格式：名称|URL 或直接填 URL）</label>
+            <textarea class="fr-input" id="cfgCustomRss" rows="3" placeholder="例如：Stratechery|https://stratechery.com/feed/">${esc((s.custom_rss_feeds || []).map((f: any) => f.name ? `${f.name}|${f.url}` : f.url).join('\n'))}</textarea>
+            <small>默认已内置 Google News 中/英头条与科技、BBC、TechCrunch、The Verge、36氪。</small>
+          </div>
+          <div class="fr-field">
             <label>twitterapi.io API Key ${s.has_twitterapi_key ? `（当前：${esc(s.twitterapi_key_masked)}${s.last_balance_usd != null ? ` · 余额 $${s.last_balance_usd}` : ''}）` : '（未配置）'}</label>
             <input class="fr-input" type="password" id="cfgTwKey" placeholder="${s.has_twitterapi_key ? '留空保持不变，输入新值覆盖' : '填入 twitterapi.io Key 用于本地独立抓 X'}" />
-            <small>未配置也可随时使用「同步现网」拉取 gavinmind.com/front/ 日报。</small>
+            <small>未配置也可免费采集全网热点，或随时使用「同步现网」拉取 gavinmind.com/front/ 日报。</small>
           </div>
           <div class="fr-field">
             <label>可选：DeepSeek / OpenAI 兼容 API Key ${s.has_deepseek_key ? `（当前：${esc(s.deepseek_key_masked)}）` : '（未配置，默认直接用 Antigravity 对话模型）'}</label>
-            <input class="fr-input" type="password" id="cfgDsKey" placeholder="${s.has_deepseek_key ? '留空保持不变，输入新值覆盖' : '留空即可，仅无人值守定时跑任务时需要'}" />
-            <small>日常使用推荐直接点「让 Antigravity 筛选与深读」，零额外 LLM 费用。</small>
+            <input class="fr-input" type="password" id="cfgDsKey" placeholder="${s.has_deepseek_key ? '留空保持不变，输入新值覆盖' : '留空即可，仅无人值守全自动跑任务时需要'}" />
+            <small>日常使用推荐直接点「让 Antigravity 梳理辩论卷宗」，零额外 LLM 费用。</small>
           </div>
           <div class="fr-field">
             <label>LLM Base URL & Model</label>
@@ -751,7 +1016,8 @@ function renderPosterModal(): string {
 
 function render() {
   let content = '';
-  if (state.view === 'home') content = renderHome();
+  if (state.view === 'issues') content = renderIssues();
+  else if (state.view === 'home') content = renderHome();
   else if (state.view === 'accounts') content = renderAccounts();
   else if (state.view === 'vault') content = renderVault();
   else content = renderSettings();
@@ -786,8 +1052,8 @@ function bindEvents() {
           if (res.vaultCounts) state.vaultCounts = res.vaultCounts;
         } else if (next === 'settings') {
           state.settings = await callServer('app_get_settings', { check_balance: true });
-        } else if (next === 'home') {
-          const res = await callServer('app_load_day', { day: state.day });
+        } else if (next === 'home' || next === 'issues') {
+          const res = await callServer('app_load_day', { day: state.day, view: next });
           applyPayload(res);
         }
         render();
@@ -807,12 +1073,14 @@ function bindEvents() {
     el.addEventListener('click', async () => {
       const d = el.dataset.day || '';
       if (!d) return;
+      const keepView = state.view === 'home' ? 'home' : 'issues';
       state.busyMsg = `加载 ${d}…`;
       render();
       try {
-        const res = await callServer('app_load_day', { day: d });
+        const res = await callServer('app_load_day', { day: d, view: keepView });
         state.busyMsg = '';
         state.topic = '';
+        state.issueCat = '';
         applyPayload(res);
         render();
       } catch (e: any) {
@@ -925,11 +1193,89 @@ function bindEvents() {
     });
   });
 
+  // Global Debate Issues (2.0) filters & actions
+  rootEl.querySelectorAll<HTMLElement>('[data-icat]').forEach((b) => {
+    b.addEventListener('click', () => { state.issueCat = b.dataset.icat || ''; render(); });
+  });
+  rootEl.querySelectorAll<HTMLElement>('[data-isort]').forEach((b) => {
+    b.addEventListener('click', () => { state.issueSort = (b.dataset.isort as 'controversy' | 'heat') || 'controversy'; render(); });
+  });
+  rootEl.querySelectorAll<HTMLElement>('[data-issue-toggle]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const id = Number(b.dataset.issueToggle);
+      if (state.openIssueIds.has(id)) state.openIssueIds.delete(id);
+      else state.openIssueIds.add(id);
+      render();
+    });
+  });
+  rootEl.querySelectorAll<HTMLElement>('[data-issue-act]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const id = Number(b.dataset.id);
+      const act = b.dataset.issueAct || '';
+      const iss = state.issues.find((x) => x.id === id);
+      if (!iss) return;
+      try {
+        const res = await callServer('app_issue_action', { id, action: act });
+        if (act === 'topic') iss.saved = Number(iss.saved) | 1;
+        else if (act === 'memo') iss.saved = Number(iss.saved) | 2;
+        else if (act === 'hide') iss.hidden = 1;
+        else if (act === 'unhide') iss.hidden = 0;
+        if (res.vaultCounts) state.vaultCounts = res.vaultCounts;
+        toast(res.msg || '已完成');
+        render();
+      } catch (e: any) {
+        toast(e.message || '操作失败');
+      }
+    });
+  });
+  rootEl.querySelectorAll<HTMLElement>('[data-issue-poster]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const id = Number(b.dataset.issuePoster);
+      const iss = state.issues.find((x) => x.id === id);
+      if (!iss) return;
+      state.posterDraft = buildPosterDraftFromIssue(iss, state.settings);
+      state.posterSaveIcloud = Boolean(state.settings?.poster_icloud_enabled);
+      state.posterLastResult = null;
+      render();
+    });
+  });
+  rootEl.querySelectorAll<HTMLElement>('[data-issue-ask]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const id = Number(b.dataset.issueAsk);
+      const iss = state.issues.find((x) => x.id === id);
+      if (!iss) return;
+      await sendToChat(
+        `请帮我深度拆解今日锋面全网争议议题「${iss.title}」（争议度 ${iss.controversy_score}，覆盖 ${iss.platforms.join('/')}）：\n` +
+        `核心辩题：${iss.debate_motion}\n` +
+        `请基于辩论卷宗，给我一份更有锋芒、逻辑闭环、适合公众号/视频口播的完整观点脚本或长文大纲。`
+      );
+    });
+  });
+
   // Sync / Fetch / AI Process buttons
   rootEl.querySelectorAll<HTMLElement>('[data-action]').forEach((b) => {
     b.addEventListener('click', async () => {
       const action = b.dataset.action;
-      if (action === 'sync_live') {
+      if (action === 'fetch_multi') {
+        state.busyMsg = '正在并发采集全网多源热点（知乎/微博/B站/虎扑/HN/Reddit/主流新闻/X）…';
+        render();
+        try {
+          const runLlm = Boolean(state.settings?.has_deepseek_key);
+          const res = await callServer('app_fetch_multi_source', { day: state.today || state.day, run_llm: runLlm });
+          state.busyMsg = '';
+          if (res.payload) applyPayload(res.payload);
+          toast(res.msg || '全网采集完成');
+          render();
+        } catch (e: any) {
+          state.busyMsg = '';
+          toast(e.message || '采集失败');
+          render();
+        }
+      } else if (action === 'ai_cluster_issues') {
+        await sendToChat(
+          `请调用 get_pending_signals 读取 ${state.day} 的全网多源热点信号，严格按「争议程度 × 热度 × 立场撕裂度」筛选出今日最具争议的 Top 6-8 个跨平台议题，以【辩论交锋风】（完整事件脉络、正反完整论证链、回合式互相质询、第三视角破局、创作者弹药库）调用 submit_issue_dossiers 写回，并刷新全网争议榜。`
+        );
+      } else if (action === 'sync_live') {
         state.busyMsg = '正在同步 gavinmind.com/front/…';
         render();
         try {
@@ -1104,6 +1450,24 @@ function bindEvents() {
       const posterBrand = (document.getElementById('cfgPosterBrand') as HTMLInputElement)?.value || '';
       const posterSeq = Number((document.getElementById('cfgPosterSeq') as HTMLInputElement)?.value || 1);
       const posterIcloudDir = (document.getElementById('cfgPosterIcloudDir') as HTMLInputElement)?.value || '';
+      const enabledSources = {
+        cn_hot: Boolean((document.getElementById('cfgSrcCnHot') as HTMLInputElement)?.checked),
+        hn: Boolean((document.getElementById('cfgSrcHn') as HTMLInputElement)?.checked),
+        reddit: Boolean((document.getElementById('cfgSrcReddit') as HTMLInputElement)?.checked),
+        news_rss: Boolean((document.getElementById('cfgSrcNews') as HTMLInputElement)?.checked),
+        x: Boolean((document.getElementById('cfgSrcX') as HTMLInputElement)?.checked),
+      };
+      const rawRss = (document.getElementById('cfgCustomRss') as HTMLTextAreaElement)?.value || '';
+      const customRssFeeds = rawRss
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const parts = line.split('|');
+          if (parts.length >= 2) return { name: parts[0].trim(), url: parts.slice(1).join('|').trim() };
+          return { name: '', url: line };
+        })
+        .filter((f) => /^https?:\/\//i.test(f.url));
       try {
         const res = await callServer('app_save_settings', {
           twitterapi_key: tw ? tw : '__UNCHANGED__',
@@ -1114,6 +1478,8 @@ function bindEvents() {
           poster_brand: posterBrand,
           poster_issue_seq: posterSeq,
           poster_icloud_dir: posterIcloudDir,
+          enabled_sources: enabledSources,
+          custom_rss_feeds: customRssFeeds,
         });
         state.settings = res.settings;
         toast(res.msg || '设置已保存');

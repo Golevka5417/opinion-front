@@ -1,5 +1,6 @@
 import * as cheerio from 'cheerio';
-import { GROUPS, todayStr, nowIso, dayMinus, safeJsonParse } from './db.mjs';
+import { GROUPS, ISSUE_CATEGORIES, PLATFORM_LABELS, todayStr, nowIso, dayMinus, safeJsonParse } from './db.mjs';
+import { collectMultiSourceSignals } from './sources/index.mjs';
 
 const TWAPI_BASE = 'https://api.twitterapi.io';
 const LIVE_BASE = 'https://gavinmind.com';
@@ -852,4 +853,281 @@ export function applyDeepRead(db, day, results) {
   }
   recomputeDigestMeta(db, day);
   return done;
+}
+
+/* ------------------------------------------------------------------ Opinion Front 2.0: Multi-Source & Debate Dossiers */
+
+export async function fetchMultiSourceSignals(db, { day = todayStr(), enabledSources, customFeeds } = {}) {
+  const { signals, report } = await collectMultiSourceSignals(db, { day, enabledSources, customFeeds });
+  let saved = 0;
+  for (const sig of signals) {
+    db.upsertSignal(sig, day);
+    saved++;
+  }
+  const counts = db.getSignalCounts(day);
+  const existing = db.getDayRow(day);
+  db.upsertDay({
+    day,
+    signals_count: counts.signals_total,
+    issues_count: existing?.issues_count || 0,
+    ran_at: nowIso(),
+    source: existing?.source || 'multi',
+  });
+  const summaryParts = Object.entries(report)
+    .map(([k, v]) => `${k}:${v.count}`)
+    .join(' / ');
+  db.log(`全网多源采集完成（${day}）：入库 ${saved} 条信号（${summaryParts}）`);
+  return { day, fetched: saved, report, counts };
+}
+
+export function getPendingSignalsForAI(db, { day = todayStr(), limit = 75, includeClustered = false } = {}) {
+  const signals = db.getSignalsByDay(day, {
+    status: includeClustered ? null : 0,
+    limit,
+  });
+  return signals.map((s) => ({
+    id: s.id,
+    platform: s.platform_label,
+    source: s.source_name,
+    lang: s.lang,
+    title: s.title,
+    summary: s.summary.slice(0, 260),
+    url: s.url,
+    heat: s.heat_norm,
+    controversy_hint: s.controversy_hint,
+    comments_count: s.comments_count,
+    comments: (s.comments_sample || []).slice(0, 4).map((c) => ({
+      author: c.author,
+      text: String(c.text || '').slice(0, 180),
+      likes: c.likes || 0,
+    })),
+  }));
+}
+
+export function applyIssueDossiers(db, day = todayStr(), { issues = [], issue_points, signal_ids_processed = [] } = {}) {
+  let savedCount = 0;
+  const markSignal = db.db.prepare('UPDATE raw_signals SET status = 1, issue_id = ? WHERE id = ?');
+  const getSignal = db.db.prepare('SELECT id, platform, source_name, title, url FROM raw_signals WHERE id = ?');
+
+  for (const raw of Array.isArray(issues) ? issues : []) {
+    if (!raw || !raw.title) continue;
+
+    // Resolve referenced signal_ids into verified source links & platforms
+    const refIds = Array.isArray(raw.signal_ids) ? raw.signal_ids.map(Number).filter(Boolean) : [];
+    const resolvedSources = [];
+    const resolvedPlatforms = new Set(Array.isArray(raw.platforms) ? raw.platforms : []);
+    for (const sid of refIds) {
+      const srow = getSignal.get(sid);
+      if (srow) {
+        const pl = PLATFORM_LABELS[srow.platform] || srow.platform;
+        resolvedPlatforms.add(pl);
+        resolvedSources.push({
+          signal_id: Number(srow.id),
+          platform: pl,
+          source_name: srow.source_name,
+          title: srow.title,
+          url: srow.url,
+        });
+      }
+    }
+
+    const explicitSources = Array.isArray(raw.sources) ? raw.sources : [];
+    const mergedSources = resolvedSources.length ? resolvedSources : explicitSources;
+
+    const normCase = (c) => {
+      const obj = c && typeof c === 'object' ? c : {};
+      const args = (Array.isArray(obj.arguments) ? obj.arguments : [])
+        .filter((a) => a && (a.point || a.reasoning))
+        .slice(0, 4)
+        .map((a) => ({
+          point: String(a.point || '').trim().slice(0, 80),
+          reasoning: String(a.reasoning || '').trim().slice(0, 500),
+          premise: String(a.premise || '').trim().slice(0, 180),
+        }));
+      const voices = (Array.isArray(obj.voices) ? obj.voices : [])
+        .filter((v) => v && (v.quote || v.text))
+        .slice(0, 3)
+        .map((v) => ({
+          platform: String(v.platform || '').trim().slice(0, 24),
+          author: String(v.author || '热评').trim().slice(0, 40),
+          quote: String(v.quote || v.text || '').trim().slice(0, 260),
+          url: String(v.url || '').trim(),
+        }));
+      return {
+        stance: String(obj.stance || '').trim().slice(0, 220),
+        arguments: args,
+        voices,
+      };
+    };
+
+    const normCross = (arr) =>
+      (Array.isArray(arr) ? arr : [])
+        .filter((r) => r && (r.challenge || r.rebuttal))
+        .slice(0, 4)
+        .map((r) => ({
+          round_title: String(r.round_title || '核心交锋').trim().slice(0, 80),
+          challenge: String(r.challenge || '').trim().slice(0, 420),
+          rebuttal: String(r.rebuttal || '').trim().slice(0, 420),
+        }));
+
+    const kit = raw.creator_kit && typeof raw.creator_kit === 'object' ? raw.creator_kit : {};
+    const issueId = db.upsertIssue(
+      {
+        issue_key: raw.issue_key || `${day}_${String(raw.title).trim().slice(0, 36)}`,
+        title: raw.title,
+        hook: raw.hook || '',
+        category: ISSUE_CATEGORIES[raw.category] ? raw.category : 'tech',
+        controversy_score: raw.controversy_score ?? 75,
+        heat_score: raw.heat_score ?? 75,
+        pro_pct: raw.pro_pct ?? 50,
+        platforms: [...resolvedPlatforms],
+        background: raw.background || '',
+        debate_motion: raw.debate_motion || '',
+        pro_case: normCase(raw.pro_case),
+        con_case: normCase(raw.con_case),
+        cross_exam: normCross(raw.cross_exam),
+        third_view: raw.third_view || '',
+        creator_kit: {
+          angles: (Array.isArray(kit.angles) ? kit.angles : []).filter(Boolean).slice(0, 4),
+          quote: String(kit.quote || '').trim().slice(0, 120),
+          opening_script: String(kit.opening_script || '').trim().slice(0, 320),
+        },
+        sources: mergedSources,
+      },
+      day
+    );
+
+    for (const sid of refIds) {
+      markSignal.run(issueId, sid);
+    }
+    savedCount++;
+  }
+
+  // Mark any additional processed/filtered-out signals as handled (status = 2)
+  const markIgnored = db.db.prepare('UPDATE raw_signals SET status = 2 WHERE id = ? AND status = 0');
+  for (const sid of Array.isArray(signal_ids_processed) ? signal_ids_processed : []) {
+    if (Number(sid)) markIgnored.run(Number(sid));
+  }
+
+  const totalIssues = db.getIssuesByDay(day, { includeHidden: false }).length;
+  const sigCounts = db.getSignalCounts(day);
+  const existing = db.getDayRow(day);
+  db.upsertDay({
+    day,
+    signals_count: sigCounts.signals_total,
+    issues_count: totalIssues,
+    issue_points: Array.isArray(issue_points) && issue_points.length ? issue_points.slice(0, 4) : (existing?.issue_points || []),
+    ran_at: nowIso(),
+    source: existing?.source || 'multi',
+  });
+  db.log(`写入 ${savedCount} 份全网争议辩论卷宗（${day}，共 ${totalIssues} 个议题）`);
+  return { saved: savedCount, total_issues: totalIssues };
+}
+
+export async function runAutoIssuePipeline(db, day = todayStr(), { maxIssues = 6 } = {}) {
+  const signals = getPendingSignalsForAI(db, { day, limit: 75, includeClustered: false });
+  if (!signals.length) {
+    return { clustered: 0, issues: 0, points: [] };
+  }
+
+  const catsText = Object.entries(ISSUE_CATEGORIES).map(([k, v]) => `${k}=${v}`).join('，');
+
+  // Step 1: Cluster signals into top controversial issues
+  const compactList = signals.map((s) => ({
+    id: s.id,
+    p: s.platform,
+    t: s.title,
+    s: s.summary.slice(0, 140),
+    h: s.heat,
+    c: s.controversy_hint,
+  }));
+
+  const clusterPrompt =
+    '你是「锋面 2.0」全网争议总编。以下是过去 24 小时来自中英文多平台（X、知乎、微博、B站、虎扑、Hacker News、Reddit、主流新闻）的热点事件、新闻与观点。\n' +
+    '任务：把指向同一事件或同一公共议题的信号聚类，严格以【争议程度 × 热度 × 立场撕裂度】为收录标准，选出最值得深度辩论的 Top ' + maxIssues + ' 个议题。\n' +
+    '剔除标准：一边倒无争议的纯灾害/官宣/促销/娱乐八卦/常规产品更新。\n' +
+    `分类键只能是：${catsText}。\n` +
+    '输出 JSON 数组，每项格式：{"title":"议题标题(15-28字)","category":"分类键","controversy_score":0-99整数,"heat_score":0-99整数,"signal_ids":[关联信号id数组],"why_controversial":"一句话说明为什么今天争议最大"}\n' +
+    '只输出 JSON 数组。\n\n' +
+    JSON.stringify(compactList);
+
+  const clusters = await callOpenAICompatible(db, clusterPrompt, 3500, false);
+  const picked = (Array.isArray(clusters) ? clusters : []).slice(0, maxIssues);
+
+  const signalById = new Map(signals.map((s) => [s.id, s]));
+  const builtDossiers = [];
+
+  // Step 2: Generate complete Debate Dossier for each selected cluster
+  for (const cl of picked) {
+    const refSignals = (Array.isArray(cl.signal_ids) ? cl.signal_ids : [])
+      .map((id) => signalById.get(Number(id)))
+      .filter(Boolean);
+
+    const dossierPrompt =
+      '你是顶级辩论专栏主编。请基于以下跨平台原始新闻与评论素材，为该争议议题撰写一份【完整、犀利、极具戏剧张力与阅读吸引力的「辩论交锋卷宗」】。\n' +
+      '写作铁律：\n' +
+      '1. 观点阐述必须完整！绝不用干瘪的 20 字短句敷衍，每条论据都要把“核心主张 + 事实/逻辑推演 + 隐含前提”讲透。\n' +
+      '2. 风格为【辩论交锋风】：正反双方针锋相对，并在 cross_exam 中呈现 2-3 轮直击对方死穴的「犀利质询 vs 正面反击」。\n' +
+      '3. 语言鲜活有吸引力，开篇 hook 一句话点爆冲突感。\n' +
+      '4. 忠实引用素材中出现的真实观点与链接，不得编造不存在的出处。\n\n' +
+      `议题：${cl.title}\n初步争议说明：${cl.why_controversial || ''}\n原始素材：\n${JSON.stringify(refSignals, null, 2)}\n\n` +
+      '严格输出单个 JSON 对象：\n{\n' +
+      '  "title": "精准有力的议题标题（15-28字）",\n' +
+      '  "hook": "吸睛开场钩子（40-80字，一句话点爆冲突感或反常识张力）",\n' +
+      '  "category": "' + (cl.category || 'tech') + '",\n' +
+      '  "controversy_score": ' + (Number(cl.controversy_score) || 82) + ',\n' +
+      '  "heat_score": ' + (Number(cl.heat_score) || 80) + ',\n' +
+      '  "pro_pct": 正方支持比例整数(15-85),\n' +
+      '  "background": "完整事件脉络（160-260字，清晰交代导火索、关键事实与各方动作，读完无需再去搜新闻）",\n' +
+      '  "debate_motion": "辩论赛风格的正式核心辩题（20-45字）",\n' +
+      '  "pro_case": {\n' +
+      '    "stance": "正方核心立场宣言（30-60字）",\n' +
+      '    "arguments": [{"point": "论点标题", "reasoning": "90-150字完整逻辑推演与事实论据", "premise": "隐含的价值前提（20-40字）"}],\n' +
+      '    "voices": [{"platform": "平台名", "author": "作者或身份", "quote": "代表性观点中文转述或原声（40-90字）", "url": "对应素材url"}]\n' +
+      '  },\n' +
+      '  "con_case": {同 pro_case 结构，针锋相对的反方完整立论，2-3条完整 arguments},\n' +
+      '  "cross_exam": [\n' +
+      '    {"round_title": "第一回合交锋焦点", "challenge": "直击对方逻辑软肋的犀利质询（70-120字）", "rebuttal": "另一方的正面拆招与反击（70-120字）"}\n' +
+      '  ],\n' +
+      '  "third_view": "第三视角/破局洞察（150-240字，跳出非黑即白，揭示深层结构性矛盾、利益博弈或长期变量）",\n' +
+      '  "creator_kit": {\n' +
+      '    "opening_script": "一段80-120字可直接用于文章或视频的强钩子开场白",\n' +
+      '    "angles": ["切入角度1（40-70字）", "切入角度2（40-70字）", "切入角度3（40-70字）"],\n' +
+      '    "quote": "一句极具传播力的金句（15-26字）"\n' +
+      '  }\n' +
+      '}\n只输出 JSON。';
+
+    try {
+      const dossier = await callOpenAICompatible(db, dossierPrompt, 5000, true);
+      builtDossiers.push({
+        ...dossier,
+        signal_ids: cl.signal_ids || [],
+      });
+    } catch (e) {
+      db.log(`生成辩论卷宗失败 (${cl.title}): ${e.message}`);
+    }
+  }
+
+  let issuePoints = [];
+  if (builtDossiers.length > 0) {
+    try {
+      const summaryLines = builtDossiers.map(
+        (d) => `[争议度 ${d.controversy_score}] ${d.title}｜辩题：${d.debate_motion}`
+      );
+      const p = await callOpenAICompatible(
+        db,
+        `以下是今日全网最具争议的焦点议题：\n${summaryLines.join('\n')}\n\n请写 3 句「今日全网锋面速览」（每句 45-65 字），点明今天最值得关注的三场交锋核心冲突。输出 JSON 字符串数组。`,
+        1200,
+        false
+      );
+      if (Array.isArray(p)) issuePoints = p.filter((x) => typeof x === 'string').slice(0, 3);
+    } catch { /* ignore */ }
+  }
+
+  const res = applyIssueDossiers(db, day, {
+    issues: builtDossiers,
+    issue_points: issuePoints,
+    signal_ids_processed: signals.map((s) => s.id),
+  });
+  return { clustered: picked.length, issues: res.saved, total_issues: res.total_issues, points: issuePoints };
 }

@@ -11,6 +11,27 @@ export const GROUPS = {
   zh: '中文圈',
 };
 
+export const ISSUE_CATEGORIES = {
+  tech: '科技/AI',
+  biz: '商业/经济',
+  society: '社会/文化',
+  policy: '公共/国际',
+  life: '职场/生活',
+};
+
+export const PLATFORM_LABELS = {
+  x: 'X',
+  zhihu: '知乎',
+  weibo: '微博',
+  bilibili: 'B站',
+  hupu: '虎扑',
+  douban: '豆瓣',
+  hn: 'HN',
+  reddit: 'Reddit',
+  news: '新闻',
+  rss: 'RSS',
+};
+
 export const SEED_ACCOUNTS = {
   tech: [
     'elonmusk', 'sama', 'ylecun', 'GaryMarcus', 'karpathy', 'AndrewYNg',
@@ -172,6 +193,7 @@ export class FrontDB {
       CREATE TABLE IF NOT EXISTS saved_notes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         item_id INTEGER DEFAULT NULL,
+        issue_id INTEGER DEFAULT NULL,
         kind TEXT NOT NULL,
         day TEXT NOT NULL,
         author TEXT NOT NULL DEFAULT '',
@@ -183,7 +205,65 @@ export class FrontDB {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_saved_notes_kind ON saved_notes(kind, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS raw_signals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sig_id TEXT UNIQUE NOT NULL,
+        day TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        source_name TEXT NOT NULL DEFAULT '',
+        lang TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        url TEXT NOT NULL DEFAULT '',
+        author TEXT NOT NULL DEFAULT '',
+        heat_raw REAL NOT NULL DEFAULT 0,
+        heat_norm INTEGER NOT NULL DEFAULT 50,
+        comments_count INTEGER NOT NULL DEFAULT 0,
+        controversy_hint INTEGER NOT NULL DEFAULT 50,
+        comments_sample TEXT NOT NULL DEFAULT '[]',
+        published_at TEXT NOT NULL DEFAULT '',
+        status INTEGER NOT NULL DEFAULT 0,
+        issue_id INTEGER DEFAULT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_signals_day_status ON raw_signals(day, status, controversy_hint DESC);
+
+      CREATE TABLE IF NOT EXISTS issues (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        issue_key TEXT UNIQUE NOT NULL,
+        day TEXT NOT NULL,
+        title TEXT NOT NULL,
+        hook TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT 'tech',
+        controversy_score INTEGER NOT NULL DEFAULT 0,
+        heat_score INTEGER NOT NULL DEFAULT 0,
+        pro_pct INTEGER NOT NULL DEFAULT 50,
+        platforms_json TEXT NOT NULL DEFAULT '[]',
+        background TEXT NOT NULL DEFAULT '',
+        debate_motion TEXT NOT NULL DEFAULT '',
+        pro_case_json TEXT NOT NULL DEFAULT '{}',
+        con_case_json TEXT NOT NULL DEFAULT '{}',
+        cross_exam_json TEXT NOT NULL DEFAULT '[]',
+        third_view TEXT NOT NULL DEFAULT '',
+        creator_kit_json TEXT NOT NULL DEFAULT '{}',
+        sources_json TEXT NOT NULL DEFAULT '[]',
+        saved INTEGER NOT NULL DEFAULT 0,
+        hidden INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_issues_day_score ON issues(day, controversy_score DESC, heat_score DESC);
     `);
+
+    // Safe migrations for existing SQLite databases created by v1.0
+    const tryAlter = (sql) => {
+      try { this.db.exec(sql); } catch { /* column already exists */ }
+    };
+    tryAlter('ALTER TABLE days ADD COLUMN signals_count INTEGER NOT NULL DEFAULT 0');
+    tryAlter('ALTER TABLE days ADD COLUMN issues_count INTEGER NOT NULL DEFAULT 0');
+    tryAlter("ALTER TABLE days ADD COLUMN issue_points TEXT NOT NULL DEFAULT '[]'");
+    tryAlter('ALTER TABLE saved_notes ADD COLUMN issue_id INTEGER DEFAULT NULL');
   }
 
   seedAccountsIfEmpty() {
@@ -220,6 +300,14 @@ export class FrontDB {
       poster_icloud_enabled: cfg.poster_icloud_enabled !== undefined ? Boolean(cfg.poster_icloud_enabled) : icloudAvailable,
       poster_icloud_dir: cfg.poster_icloud_dir || path.join(defaultIcloudRoot, '科技漫游-每日观点海报'),
       poster_icloud_available: icloudAvailable,
+      enabled_sources: cfg.enabled_sources || {
+        cn_hot: true,
+        hn: true,
+        reddit: true,
+        news_rss: true,
+        x: true,
+      },
+      custom_rss_feeds: Array.isArray(cfg.custom_rss_feeds) ? cfg.custom_rss_feeds : [],
       last_sync_at: cfg.last_sync_at || null,
       last_balance: cfg.last_balance ?? null,
       last_balance_at: cfg.last_balance_at || null,
@@ -261,6 +349,8 @@ export class FrontDB {
       poster_icloud_enabled: cfg.poster_icloud_enabled,
       poster_icloud_dir: cfg.poster_icloud_dir,
       poster_icloud_available: cfg.poster_icloud_available,
+      enabled_sources: cfg.enabled_sources,
+      custom_rss_feeds: cfg.custom_rss_feeds,
       data_dir: this.dataDir,
       last_sync_at: cfg.last_sync_at,
       last_balance: cfg.last_balance,
@@ -324,7 +414,7 @@ export class FrontDB {
 
   listDays(limit = 30) {
     return this.db
-      .prepare('SELECT day, fetched, opinions, ran_at, source FROM days WHERE opinions > 0 ORDER BY day DESC LIMIT ?')
+      .prepare('SELECT day, fetched, opinions, signals_count, issues_count, ran_at, source FROM days WHERE opinions > 0 OR issues_count > 0 OR signals_count > 0 ORDER BY day DESC LIMIT ?')
       .all(limit);
   }
 
@@ -335,7 +425,10 @@ export class FrontDB {
       day: r.day,
       fetched: Number(r.fetched) || 0,
       opinions: Number(r.opinions) || 0,
+      signals_count: Number(r.signals_count) || 0,
+      issues_count: Number(r.issues_count) || 0,
       points: safeJsonParse(r.points, []),
+      issue_points: safeJsonParse(r.issue_points, []),
       topics: safeJsonParse(r.topics, []),
       ran_at: r.ran_at || '',
       cost_credits: Number(r.cost_credits) || 0,
@@ -343,27 +436,33 @@ export class FrontDB {
     };
   }
 
-  upsertDay({ day, fetched, opinions, points, topics, ran_at, cost_credits, source }) {
+  upsertDay({ day, fetched, opinions, signals_count, issues_count, points, issue_points, topics, ran_at, cost_credits, source }) {
     const existing = this.db.prepare('SELECT * FROM days WHERE day = ?').get(day);
     const nextFetched = fetched ?? (existing ? existing.fetched : 0);
     const nextOpinions = opinions ?? (existing ? existing.opinions : 0);
+    const nextSignals = signals_count ?? (existing ? existing.signals_count : 0);
+    const nextIssues = issues_count ?? (existing ? existing.issues_count : 0);
     const nextPoints = points !== undefined ? JSON.stringify(points) : (existing ? existing.points : '[]');
+    const nextIssuePoints = issue_points !== undefined ? JSON.stringify(issue_points) : (existing ? existing.issue_points : '[]');
     const nextTopics = topics !== undefined ? JSON.stringify(topics) : (existing ? existing.topics : '[]');
     const nextRanAt = ran_at || (existing ? existing.ran_at : nowIso());
     const nextCost = cost_credits !== undefined ? cost_credits : (existing ? existing.cost_credits : 0);
     const nextSource = source || (existing ? existing.source : 'local');
     this.db.prepare(`
-      INSERT INTO days (day, fetched, opinions, points, topics, ran_at, cost_credits, source)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO days (day, fetched, opinions, signals_count, issues_count, points, issue_points, topics, ran_at, cost_credits, source)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(day) DO UPDATE SET
         fetched = excluded.fetched,
         opinions = excluded.opinions,
+        signals_count = excluded.signals_count,
+        issues_count = excluded.issues_count,
         points = excluded.points,
+        issue_points = excluded.issue_points,
         topics = excluded.topics,
         ran_at = excluded.ran_at,
         cost_credits = excluded.cost_credits,
         source = excluded.source
-    `).run(day, nextFetched, nextOpinions, nextPoints, nextTopics, nextRanAt, nextCost, nextSource);
+    `).run(day, nextFetched, nextOpinions, nextSignals, nextIssues, nextPoints, nextIssuePoints, nextTopics, nextRanAt, nextCost, nextSource);
   }
 
   hydrateItem(r) {
@@ -734,6 +833,10 @@ export class FrontDB {
       const bit = row.kind === 'topic' ? 1 : 2;
       this.db.prepare('UPDATE items SET saved = saved & ? WHERE id = ?').run(~bit, row.item_id);
     }
+    if (row.issue_id) {
+      const bit = row.kind === 'topic' ? 1 : 2;
+      this.db.prepare('UPDATE issues SET saved = saved & ? WHERE id = ?').run(~bit, row.issue_id);
+    }
     if (row.md_path && fs.existsSync(row.md_path)) {
       try { fs.unlinkSync(row.md_path); } catch { /* ignore */ }
     }
@@ -744,5 +847,380 @@ export class FrontDB {
     const t = this.db.prepare("SELECT COUNT(*) AS n FROM saved_notes WHERE kind = 'topic'").get();
     const m = this.db.prepare("SELECT COUNT(*) AS n FROM saved_notes WHERE kind = 'memo'").get();
     return { topics: Number(t?.n || 0), memos: Number(m?.n || 0) };
+  }
+
+  /* ---------------- Multi-Source Raw Signals ---------------- */
+
+  upsertSignal(sig, day = todayStr()) {
+    const now = nowIso();
+    const existing = this.db.prepare('SELECT id FROM raw_signals WHERE sig_id = ?').get(sig.sig_id);
+    const commentsJson = JSON.stringify(Array.isArray(sig.comments_sample) ? sig.comments_sample : []);
+    if (existing) {
+      this.db.prepare(`
+        UPDATE raw_signals SET
+          heat_raw = MAX(heat_raw, ?),
+          heat_norm = MAX(heat_norm, ?),
+          comments_count = MAX(comments_count, ?),
+          controversy_hint = MAX(controversy_hint, ?),
+          comments_sample = CASE WHEN ? != '[]' THEN ? ELSE comments_sample END
+        WHERE id = ?
+      `).run(
+        Number(sig.heat_raw || 0),
+        Number(sig.heat_norm || 50),
+        Number(sig.comments_count || 0),
+        Number(sig.controversy_hint || 50),
+        commentsJson,
+        commentsJson,
+        existing.id
+      );
+      return Number(existing.id);
+    }
+    const res = this.db.prepare(`
+      INSERT INTO raw_signals (
+        sig_id, day, platform, source_name, lang, title, summary, url, author,
+        heat_raw, heat_norm, comments_count, controversy_hint, comments_sample,
+        published_at, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `).run(
+      String(sig.sig_id),
+      day,
+      String(sig.platform || 'news'),
+      String(sig.source_name || ''),
+      String(sig.lang || ''),
+      String(sig.title || '').slice(0, 300),
+      String(sig.summary || '').slice(0, 600),
+      String(sig.url || ''),
+      String(sig.author || ''),
+      Number(sig.heat_raw || 0),
+      Number(sig.heat_norm || 50),
+      Number(sig.comments_count || 0),
+      Number(sig.controversy_hint || 50),
+      commentsJson,
+      String(sig.published_at || ''),
+      now
+    );
+    return Number(res.lastInsertRowid);
+  }
+
+  hydrateSignal(r) {
+    if (!r) return null;
+    return {
+      id: Number(r.id),
+      sig_id: r.sig_id,
+      day: r.day,
+      platform: r.platform,
+      platform_label: PLATFORM_LABELS[r.platform] || r.platform,
+      source_name: r.source_name || '',
+      lang: r.lang || '',
+      title: r.title || '',
+      summary: r.summary || '',
+      url: r.url || '',
+      author: r.author || '',
+      heat_raw: Number(r.heat_raw || 0),
+      heat_norm: Number(r.heat_norm || 50),
+      comments_count: Number(r.comments_count || 0),
+      controversy_hint: Number(r.controversy_hint || 50),
+      comments_sample: safeJsonParse(r.comments_sample, []),
+      published_at: r.published_at || '',
+      status: Number(r.status || 0),
+      issue_id: r.issue_id ? Number(r.issue_id) : null,
+    };
+  }
+
+  getSignalsByDay(day, { status = null, limit = 100 } = {}) {
+    const conds = ['day = ?'];
+    const params = [day];
+    if (status !== null && status !== undefined) {
+      conds.push('status = ?');
+      params.push(Number(status));
+    }
+    params.push(limit);
+    const rows = this.db.prepare(`
+      SELECT * FROM raw_signals
+      WHERE ${conds.join(' AND ')}
+      ORDER BY (controversy_hint * 0.6 + heat_norm * 0.4) DESC, id ASC
+      LIMIT ?
+    `).all(...params);
+    return rows.map((r) => this.hydrateSignal(r));
+  }
+
+  getSignalCounts(day) {
+    const row = this.db.prepare(`
+      SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN status = 0 THEN 1 ELSE 0 END) AS pending,
+        SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END) AS clustered
+      FROM raw_signals WHERE day = ?
+    `).get(day);
+    return {
+      signals_total: Number(row?.total || 0),
+      signals_pending: Number(row?.pending || 0),
+      signals_clustered: Number(row?.clustered || 0),
+    };
+  }
+
+  /* ---------------- Aggregated Debate Issues (Opinion Front 2.0) ---------------- */
+
+  hydrateIssue(r) {
+    if (!r) return null;
+    const platforms = safeJsonParse(r.platforms_json, []);
+    const proCase = safeJsonParse(r.pro_case_json, {});
+    const conCase = safeJsonParse(r.con_case_json, {});
+    const crossExam = safeJsonParse(r.cross_exam_json, []);
+    const creatorKit = safeJsonParse(r.creator_kit_json, {});
+    const sources = safeJsonParse(r.sources_json, []);
+    return {
+      id: Number(r.id),
+      issue_key: r.issue_key,
+      day: r.day,
+      title: r.title || '',
+      hook: r.hook || '',
+      category: r.category || 'tech',
+      category_label: ISSUE_CATEGORIES[r.category] || '热点议题',
+      controversy_score: Number(r.controversy_score || 0),
+      heat_score: Number(r.heat_score || 0),
+      pro_pct: Number(r.pro_pct ?? 50),
+      platforms: Array.isArray(platforms) ? platforms : [],
+      background: r.background || '',
+      debate_motion: r.debate_motion || '',
+      pro_case: {
+        stance: proCase.stance || '',
+        arguments: Array.isArray(proCase.arguments) ? proCase.arguments : [],
+        voices: Array.isArray(proCase.voices) ? proCase.voices : [],
+      },
+      con_case: {
+        stance: conCase.stance || '',
+        arguments: Array.isArray(conCase.arguments) ? conCase.arguments : [],
+        voices: Array.isArray(conCase.voices) ? conCase.voices : [],
+      },
+      cross_exam: Array.isArray(crossExam) ? crossExam : [],
+      third_view: r.third_view || '',
+      creator_kit: {
+        angles: Array.isArray(creatorKit.angles) ? creatorKit.angles : [],
+        quote: creatorKit.quote || '',
+        opening_script: creatorKit.opening_script || '',
+      },
+      sources: Array.isArray(sources) ? sources : [],
+      saved: Number(r.saved || 0),
+      hidden: Number(r.hidden || 0),
+      created_at: r.created_at || '',
+      updated_at: r.updated_at || '',
+    };
+  }
+
+  upsertIssue(issue, day = todayStr()) {
+    const now = nowIso();
+    const issueKey = String(issue.issue_key || `${day}_${String(issue.title || '').slice(0, 32)}`);
+    const cat = ISSUE_CATEGORIES[issue.category] ? issue.category : 'tech';
+    const existing = this.db.prepare('SELECT id FROM issues WHERE issue_key = ?').get(issueKey);
+
+    const platformsJson = JSON.stringify(Array.isArray(issue.platforms) ? issue.platforms : []);
+    const proCaseJson = JSON.stringify(issue.pro_case || {});
+    const conCaseJson = JSON.stringify(issue.con_case || {});
+    const crossExamJson = JSON.stringify(Array.isArray(issue.cross_exam) ? issue.cross_exam : []);
+    const creatorKitJson = JSON.stringify(issue.creator_kit || {});
+    const sourcesJson = JSON.stringify(Array.isArray(issue.sources) ? issue.sources : []);
+
+    const controversyScore = Math.max(0, Math.min(99, Math.round(Number(issue.controversy_score || 70))));
+    const heatScore = Math.max(0, Math.min(99, Math.round(Number(issue.heat_score || 70))));
+    const proPct = Math.max(5, Math.min(95, Math.round(Number(issue.pro_pct ?? 50))));
+
+    if (existing) {
+      this.db.prepare(`
+        UPDATE issues SET
+          title = ?, hook = ?, category = ?, controversy_score = ?, heat_score = ?, pro_pct = ?,
+          platforms_json = ?, background = ?, debate_motion = ?, pro_case_json = ?, con_case_json = ?,
+          cross_exam_json = ?, third_view = ?, creator_kit_json = ?, sources_json = ?, updated_at = ?
+        WHERE id = ?
+      `).run(
+        String(issue.title || '').slice(0, 160),
+        String(issue.hook || '').slice(0, 360),
+        cat,
+        controversyScore,
+        heatScore,
+        proPct,
+        platformsJson,
+        String(issue.background || ''),
+        String(issue.debate_motion || '').slice(0, 200),
+        proCaseJson,
+        conCaseJson,
+        crossExamJson,
+        String(issue.third_view || ''),
+        creatorKitJson,
+        sourcesJson,
+        now,
+        existing.id
+      );
+      return Number(existing.id);
+    }
+
+    const res = this.db.prepare(`
+      INSERT INTO issues (
+        issue_key, day, title, hook, category, controversy_score, heat_score, pro_pct,
+        platforms_json, background, debate_motion, pro_case_json, con_case_json,
+        cross_exam_json, third_view, creator_kit_json, sources_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      issueKey,
+      day,
+      String(issue.title || '').slice(0, 160),
+      String(issue.hook || '').slice(0, 360),
+      cat,
+      controversyScore,
+      heatScore,
+      proPct,
+      platformsJson,
+      String(issue.background || ''),
+      String(issue.debate_motion || '').slice(0, 200),
+      proCaseJson,
+      conCaseJson,
+      crossExamJson,
+      String(issue.third_view || ''),
+      creatorKitJson,
+      sourcesJson,
+      now,
+      now
+    );
+    return Number(res.lastInsertRowid);
+  }
+
+  getIssuesByDay(day, { includeHidden = true, category = '', limit = 40 } = {}) {
+    const conds = ['day = ?'];
+    const params = [day];
+    if (!includeHidden) conds.push('hidden = 0');
+    if (category) {
+      conds.push('category = ?');
+      params.push(category);
+    }
+    params.push(limit);
+    const rows = this.db.prepare(`
+      SELECT * FROM issues
+      WHERE ${conds.join(' AND ')}
+      ORDER BY controversy_score DESC, heat_score DESC, id ASC
+      LIMIT ?
+    `).all(...params);
+    return rows.map((r) => this.hydrateIssue(r));
+  }
+
+  getIssueById(id) {
+    const r = this.db.prepare('SELECT * FROM issues WHERE id = ?').get(Number(id));
+    return this.hydrateIssue(r);
+  }
+
+  toggleHideIssue(id, hidden) {
+    this.db.prepare('UPDATE issues SET hidden = ? WHERE id = ?').run(hidden ? 1 : 0, Number(id));
+  }
+
+  searchIssues(query, days = 30, limit = 25) {
+    const since = dayMinus(days);
+    const q = `%${String(query || '').trim()}%`;
+    const rows = this.db.prepare(`
+      SELECT * FROM issues
+      WHERE day >= ? AND hidden = 0
+        AND (title LIKE ? OR hook LIKE ? OR debate_motion LIKE ? OR background LIKE ? OR third_view LIKE ?)
+      ORDER BY controversy_score DESC, day DESC
+      LIMIT ?
+    `).all(since, q, q, q, q, q, limit);
+    return rows.map((r) => this.hydrateIssue(r));
+  }
+
+  saveIssueNote(issueId, kind, customNote = '') {
+    const issue = this.getIssueById(issueId);
+    if (!issue) throw new Error('找不到该争议议题');
+    if (kind !== 'topic' && kind !== 'memo') throw new Error('不支持的类型');
+
+    const fmtArgs = (arr) =>
+      (arr || [])
+        .map((a, idx) =>
+          `${idx + 1}. **${a.point || ''}**：${a.reasoning || ''}` +
+          (a.premise ? `\n   - *隐含前提*：${a.premise}` : '')
+        )
+        .join('\n');
+
+    const fmtVoices = (arr) =>
+      (arr || [])
+        .map((v) => `- [${v.platform || '全网'}] ${v.author || '热评'}：「${v.quote || v.text || ''}」${v.url ? ` ([原链](${v.url}))` : ''}`)
+        .join('\n');
+
+    const fmtCross = (arr) =>
+      (arr || [])
+        .map((r, idx) => [
+          `### 交锋回合 ${idx + 1}：${r.round_title || ''}`,
+          `- **犀利质询**：${r.challenge || ''}`,
+          `- **正面反击**：${r.rebuttal || ''}`,
+        ].join('\n'))
+        .join('\n\n');
+
+    const fmtSources = (arr) =>
+      (arr || [])
+        .map((s) => `- [${s.platform || '信源'}] ${s.title || s.source_name || ''} ${s.url ? `(${s.url})` : ''}`)
+        .join('\n');
+
+    const sections = [
+      `# ${issue.title}`,
+      '',
+      `> ${issue.hook}`,
+      '',
+      `- 日期：${issue.day}`,
+      `- 分类：${issue.category_label}`,
+      `- 争议度：${issue.controversy_score} ｜ 全网热度：${issue.heat_score} ｜ 立场分布：正方 ${issue.pro_pct}% / 反方 ${100 - issue.pro_pct}%`,
+      issue.platforms.length ? `- 覆盖平台：${issue.platforms.join(' / ')}` : null,
+      '',
+      '## 核心辩题',
+      '',
+      `**${issue.debate_motion}**`,
+      '',
+      '## 事件脉络',
+      '',
+      issue.background,
+      '',
+      '## 正方完整立论',
+      '',
+      issue.pro_case.stance ? `**核心立场**：${issue.pro_case.stance}\n` : null,
+      fmtArgs(issue.pro_case.arguments),
+      issue.pro_case.voices?.length ? `\n### 正方代表原声\n${fmtVoices(issue.pro_case.voices)}` : null,
+      '',
+      '## 反方完整立论',
+      '',
+      issue.con_case.stance ? `**核心立场**：${issue.con_case.stance}\n` : null,
+      fmtArgs(issue.con_case.arguments),
+      issue.con_case.voices?.length ? `\n### 反方代表原声\n${fmtVoices(issue.con_case.voices)}` : null,
+      '',
+      issue.cross_exam.length ? `## 回合式互相质询\n\n${fmtCross(issue.cross_exam)}\n` : null,
+      issue.third_view ? `## 第三视角 / 破局洞察\n\n${issue.third_view}\n` : null,
+      issue.creator_kit.opening_script ? `## 创作者开场白参考\n\n> ${issue.creator_kit.opening_script}\n` : null,
+      issue.creator_kit.angles?.length ? `## 切入角度\n\n${issue.creator_kit.angles.map((a) => `- ${a}`).join('\n')}\n` : null,
+      issue.creator_kit.quote ? `## 语录金句\n\n「${issue.creator_kit.quote}」\n` : null,
+      issue.sources.length ? `## 关联原始信源\n\n${fmtSources(issue.sources)}\n` : null,
+      customNote ? `## 我的笔记\n\n${customNote}\n` : null,
+      kind === 'memo' ? '\n#锋面 #全网争议\n' : '\n#锋面 #全网争议 #选题\n',
+    ].filter((x) => x !== null).join('\n');
+
+    const cfg = this.getConfig();
+    const sub = kind === 'topic' ? 'topics' : 'memos';
+    const outDir = path.join(cfg.export_dir, sub);
+    fs.mkdirSync(outDir, { recursive: true });
+    const fileName = `${issue.day}_issue_${issue.id}.md`;
+    const mdPath = path.join(outDir, fileName);
+    fs.writeFileSync(mdPath, sections, 'utf8');
+
+    const bit = kind === 'topic' ? 1 : 2;
+    this.db.prepare('UPDATE issues SET saved = saved | ? WHERE id = ?').run(bit, issue.id);
+
+    const existing = this.db.prepare('SELECT id FROM saved_notes WHERE issue_id = ? AND kind = ?').get(issue.id, kind);
+    const now = nowIso();
+    const authorLabel = issue.platforms.slice(0, 3).join('/') || '全网热议';
+    const firstUrl = issue.sources[0]?.url || '';
+    if (existing) {
+      this.db.prepare('UPDATE saved_notes SET title=?, content=?, md_path=?, created_at=? WHERE id=?')
+        .run(issue.title, sections, mdPath, now, existing.id);
+      return { id: Number(existing.id), kind, title: issue.title, md_path: mdPath, saved: issue.saved | bit };
+    }
+
+    const res = this.db.prepare(`
+      INSERT INTO saved_notes (issue_id, kind, day, author, score, title, content, url, md_path, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(issue.id, kind, issue.day, authorLabel, issue.controversy_score, issue.title, sections, firstUrl, mdPath, now);
+    return { id: Number(res.lastInsertRowid), kind, title: issue.title, md_path: mdPath, saved: issue.saved | bit };
   }
 }
