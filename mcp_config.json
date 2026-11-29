@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "front": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/opinion-front-server",
+        "--data_dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "opinion-front",
+  "displayName": "锋面 · 每日观点",
+  "version": "1.0.0",
+  "description": "每日从 X 捞出争议最大的观点（只要观点不要新闻）：按争议度排序，配中文翻译、争议焦点、正反核心论点、关注名单与选题/闪念库，支持同步 gavinmind.com/front/ 或本地独立抓取与 AI 深读。",
+  "author": {
+    "name": "Gavin",
+    "url": "https://gavinmind.com/front/"
+  },
+  "homepage": "https://gavinmind.com/front/",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "今日锋面：梳理今天 X 上最有争议的观点，告诉我哪几个最适合我写",
+    "打开锋面交互面板，同步最新日报并查看科技/AI 分组的争议焦点",
+    "查看我收藏的锋面选题池和闪念库，挑一条帮我起文章大纲"
+  ]
+}

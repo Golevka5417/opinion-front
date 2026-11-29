@@ -1,0 +1,748 @@
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+export const GROUPS = {
+  tech: '科技/AI',
+  invest: '创业投资',
+  biz: '商业营销',
+  culture: '社会文化',
+  zh: '中文圈',
+};
+
+export const SEED_ACCOUNTS = {
+  tech: [
+    'elonmusk', 'sama', 'ylecun', 'GaryMarcus', 'karpathy', 'AndrewYNg',
+    'demishassabis', 'emollick', 'levelsio', 'dhh', 'tszzl', 'satyanadella',
+    'gdb', 'AravSrinivas', 'alexandr_wang', 'mustafasuleyman', 'ESYudkowsky',
+    'fchollet', 'bindureddy', 'JeffDean', 'sundarpichai',
+  ],
+  invest: [
+    'paulg', 'naval', 'pmarca', 'balajis', 'chamath', 'DavidSacks', 'Jason',
+    'garrytan', 'bhorowitz', 'VitalikButerin', 'saylor', 'cdixon', 'eladgil',
+    'shl', 'patrickc', 'collision', 'BillAckman',
+  ],
+  biz: [
+    'AlexHormozi', 'codie_sanchez', 'SahilBloom', 'thedankoe', 'garyvee',
+    'MrBeast', 'ShaanVP', 'dickiebush', 'JamesClear', 'morganhousel',
+    'profgalloway', 'tferriss', 'george__mack', 'Nicolascole77', 'thejustinwelsh',
+  ],
+  culture: [
+    'jordanbpeterson', 'nntaleb', 'SamHarrisOrg', 'RichardDawkins',
+    'lexfridman', 'joerogan', 'noahpinion', 'mattyglesias', 'NateSilver538',
+    'tylercowen', 'waitbutwhy', 'hubermanlab', 'DouglasKMurray',
+  ],
+  zh: [
+    'dotey', 'op7418', 'vista8', 'HuXijin_GT', 'wangzhian8848', 'fangshimin',
+  ],
+};
+
+export function todayStr() {
+  const now = new Date();
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  return fmt.format(now);
+}
+
+export function nowIso() {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(now);
+  return parts;
+}
+
+export function dayMinus(days) {
+  const d = new Date(Date.now() - days * 86400 * 1000);
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d);
+}
+
+export function formatCount(n) {
+  const v = Number(n) || 0;
+  if (v >= 100000000) return `${(v / 100000000).toFixed(1).replace(/\.0$/, '')} 亿`;
+  if (v >= 10000) return `${(v / 10000).toFixed(v >= 1000000 ? 0 : 1).replace(/\.0$/, '')} 万`;
+  return v.toLocaleString('en-US');
+}
+
+export function safeJsonParse(str, fallback) {
+  if (!str) return fallback;
+  try {
+    const parsed = JSON.parse(str);
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export class FrontDB {
+  constructor(dataDir) {
+    this.dataDir = dataDir || path.join(os.homedir(), '.gemini', 'config', 'plugins', 'opinion-front', 'data');
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    this.configPath = path.join(this.dataDir, 'config.json');
+    this.dbPath = path.join(this.dataDir, 'front.sqlite');
+    this.db = new DatabaseSync(this.dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    this.initSchema();
+    this.seedAccountsIfEmpty();
+  }
+
+  initSchema() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tid TEXT UNIQUE NOT NULL,
+        day TEXT NOT NULL,
+        lane TEXT NOT NULL DEFAULT 'list',
+        grp TEXT NOT NULL DEFAULT '',
+        author TEXT NOT NULL DEFAULT '',
+        author_name TEXT NOT NULL DEFAULT '',
+        followers INTEGER NOT NULL DEFAULT 0,
+        url TEXT NOT NULL DEFAULT '',
+        text_en TEXT NOT NULL DEFAULT '',
+        lang TEXT NOT NULL DEFAULT '',
+        posted_at TEXT DEFAULT NULL,
+        posted_label TEXT NOT NULL DEFAULT '',
+        likes INTEGER NOT NULL DEFAULT 0,
+        replies INTEGER NOT NULL DEFAULT 0,
+        quotes INTEGER NOT NULL DEFAULT 0,
+        rts INTEGER NOT NULL DEFAULT 0,
+        views INTEGER NOT NULL DEFAULT 0,
+        burst REAL NOT NULL DEFAULT 1,
+        score INTEGER NOT NULL DEFAULT 0,
+        heat INTEGER NOT NULL DEFAULT 0,
+        stage INTEGER NOT NULL DEFAULT 0,
+        topic TEXT NOT NULL DEFAULT '',
+        claim_zh TEXT NOT NULL DEFAULT '',
+        text_zh TEXT NOT NULL DEFAULT '',
+        pro_zh TEXT NOT NULL DEFAULT '',
+        con_zh TEXT NOT NULL DEFAULT '',
+        pro_pct INTEGER NOT NULL DEFAULT 50,
+        angles TEXT NOT NULL DEFAULT '[]',
+        quote_line TEXT NOT NULL DEFAULT '',
+        crux TEXT NOT NULL DEFAULT '',
+        crux_json TEXT NOT NULL DEFAULT '{}',
+        replies_json TEXT NOT NULL DEFAULT '[]',
+        saved INTEGER NOT NULL DEFAULT 0,
+        hidden INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'local',
+        updated TEXT DEFAULT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_items_day_stage ON items(day, stage, score DESC);
+      CREATE INDEX IF NOT EXISTS idx_items_author ON items(LOWER(author));
+
+      CREATE TABLE IF NOT EXISTS accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        handle TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL DEFAULT '',
+        grp TEXT NOT NULL DEFAULT 'tech',
+        followers INTEGER NOT NULL DEFAULT 0,
+        active INTEGER NOT NULL DEFAULT 1,
+        live_hits INTEGER NOT NULL DEFAULT 0,
+        added TEXT DEFAULT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS days (
+        day TEXT PRIMARY KEY,
+        fetched INTEGER NOT NULL DEFAULT 0,
+        opinions INTEGER NOT NULL DEFAULT 0,
+        points TEXT NOT NULL DEFAULT '[]',
+        topics TEXT NOT NULL DEFAULT '[]',
+        ran_at TEXT DEFAULT NULL,
+        cost_credits INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'local'
+      );
+
+      CREATE TABLE IF NOT EXISTS saved_notes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id INTEGER DEFAULT NULL,
+        kind TEXT NOT NULL,
+        day TEXT NOT NULL,
+        author TEXT NOT NULL DEFAULT '',
+        score INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        url TEXT NOT NULL DEFAULT '',
+        md_path TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_saved_notes_kind ON saved_notes(kind, created_at DESC);
+    `);
+  }
+
+  seedAccountsIfEmpty() {
+    const row = this.db.prepare('SELECT COUNT(*) AS n FROM accounts').get();
+    if (row && Number(row.n) > 0) return;
+    const now = nowIso();
+    const stmt = this.db.prepare(
+      'INSERT OR IGNORE INTO accounts (handle, grp, added) VALUES (?, ?, ?)'
+    );
+    for (const [grp, handles] of Object.entries(SEED_ACCOUNTS)) {
+      for (const h of handles) {
+        stmt.run(h, grp, now);
+      }
+    }
+  }
+
+  /* ---------------- Config & Logs ---------------- */
+
+  getConfig() {
+    let cfg = {};
+    if (fs.existsSync(this.configPath)) {
+      cfg = safeJsonParse(fs.readFileSync(this.configPath, 'utf8'), {});
+    }
+    const defaultIcloudRoot = path.join(os.homedir(), 'Library', 'Mobile Documents', 'com~apple~CloudDocs');
+    const icloudAvailable = fs.existsSync(defaultIcloudRoot);
+    return {
+      twitterapi_key: cfg.twitterapi_key || process.env.OPINION_FRONT_TWAPI_KEY || '',
+      deepseek_key: cfg.deepseek_key || process.env.DEEPSEEK_API_KEY || '',
+      deepseek_base_url: cfg.deepseek_base_url || 'https://api.deepseek.com',
+      deepseek_model: cfg.deepseek_model || 'deepseek-chat',
+      export_dir: cfg.export_dir || path.join(this.dataDir, 'archive'),
+      poster_brand: cfg.poster_brand || '科技漫游Gavin.MindIO',
+      poster_issue_seq: Number(cfg.poster_issue_seq) > 0 ? Number(cfg.poster_issue_seq) : 1,
+      poster_icloud_enabled: cfg.poster_icloud_enabled !== undefined ? Boolean(cfg.poster_icloud_enabled) : icloudAvailable,
+      poster_icloud_dir: cfg.poster_icloud_dir || path.join(defaultIcloudRoot, '科技漫游-每日观点海报'),
+      poster_icloud_available: icloudAvailable,
+      last_sync_at: cfg.last_sync_at || null,
+      last_balance: cfg.last_balance ?? null,
+      last_balance_at: cfg.last_balance_at || null,
+      run_log: Array.isArray(cfg.run_log) ? cfg.run_log : [],
+    };
+  }
+
+  saveConfig(patch) {
+    const cur = this.getConfig();
+    const next = { ...cur };
+    delete next.poster_icloud_available;
+    for (const [k, v] of Object.entries(patch)) {
+      if (v !== undefined) next[k] = v;
+    }
+    fs.writeFileSync(this.configPath, JSON.stringify(next, null, 2), { mode: 0o600 });
+    return next;
+  }
+
+  log(msg) {
+    const cfg = this.getConfig();
+    const stamp = nowIso().slice(5, 16);
+    const run_log = [...cfg.run_log, `${stamp} ${msg}`].slice(-40);
+    this.saveConfig({ run_log });
+  }
+
+  getPublicSettings() {
+    const cfg = this.getConfig();
+    const mask = (s) => (s ? `${s.slice(0, 4)}…${s.slice(-4)} (已配置)` : '');
+    return {
+      has_twitterapi_key: Boolean(cfg.twitterapi_key),
+      twitterapi_key_masked: mask(cfg.twitterapi_key),
+      has_deepseek_key: Boolean(cfg.deepseek_key),
+      deepseek_key_masked: mask(cfg.deepseek_key),
+      deepseek_base_url: cfg.deepseek_base_url,
+      deepseek_model: cfg.deepseek_model,
+      export_dir: cfg.export_dir,
+      poster_brand: cfg.poster_brand,
+      poster_issue_seq: cfg.poster_issue_seq,
+      poster_icloud_enabled: cfg.poster_icloud_enabled,
+      poster_icloud_dir: cfg.poster_icloud_dir,
+      poster_icloud_available: cfg.poster_icloud_available,
+      data_dir: this.dataDir,
+      last_sync_at: cfg.last_sync_at,
+      last_balance: cfg.last_balance,
+      last_balance_usd: cfg.last_balance != null ? Math.round((cfg.last_balance / 100000) * 100) / 100 : null,
+      run_log: cfg.run_log.slice(-12),
+    };
+  }
+
+  savePosterImage({ day, author, issueNo, pngBase64, saveToIcloud, icloudDir, brand, incrementIssue = true }) {
+    const cfg = this.getConfig();
+    const cleanBase64 = String(pngBase64 || '').replace(/^data:image\/png;base64,/, '');
+    if (!cleanBase64) throw new Error('海报图像数据为空');
+    const buf = Buffer.from(cleanBase64, 'base64');
+    if (buf.length < 100) throw new Error('海报图像数据异常');
+
+    const safeDay = String(day || todayStr()).replace(/[^0-9-]/g, '');
+    const safeIssue = String(issueNo || `NO.${String(cfg.poster_issue_seq).padStart(3, '0')}`).replace(/[^A-Za-z0-9._-]/g, '');
+    const safeAuthor = String(author || 'opinion').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 28) || 'opinion';
+    const filename = `${safeDay}-${safeIssue}-${safeAuthor}.png`;
+
+    const localDir = path.join(cfg.export_dir, 'posters');
+    fs.mkdirSync(localDir, { recursive: true });
+    const localPath = path.join(localDir, filename);
+    fs.writeFileSync(localPath, buf);
+
+    let icloudPath = '';
+    let icloudError = '';
+    const useIcloud = saveToIcloud !== undefined ? Boolean(saveToIcloud) : cfg.poster_icloud_enabled;
+    const targetIcloudDir = (icloudDir && String(icloudDir).trim()) || cfg.poster_icloud_dir;
+
+    if (useIcloud && targetIcloudDir) {
+      try {
+        fs.mkdirSync(targetIcloudDir, { recursive: true });
+        icloudPath = path.join(targetIcloudDir, filename);
+        fs.writeFileSync(icloudPath, buf);
+      } catch (err) {
+        icloudError = err?.message || String(err);
+      }
+    }
+
+    const patch = {
+      poster_icloud_enabled: useIcloud,
+    };
+    if (brand && String(brand).trim()) patch.poster_brand = String(brand).trim();
+    if (targetIcloudDir) patch.poster_icloud_dir = targetIcloudDir;
+    if (incrementIssue) patch.poster_issue_seq = cfg.poster_issue_seq + 1;
+    this.saveConfig(patch);
+
+    this.log(`导出海报 ${filename}${icloudPath ? '（已同步 iCloud）' : ''}`);
+    return {
+      filename,
+      local_path: localPath,
+      icloud_path: icloudPath,
+      icloud_error: icloudError,
+      bytes: buf.length,
+      settings: this.getPublicSettings(),
+    };
+  }
+
+  /* ---------------- Days & Items ---------------- */
+
+  listDays(limit = 30) {
+    return this.db
+      .prepare('SELECT day, fetched, opinions, ran_at, source FROM days WHERE opinions > 0 ORDER BY day DESC LIMIT ?')
+      .all(limit);
+  }
+
+  getDayRow(day) {
+    const r = this.db.prepare('SELECT * FROM days WHERE day = ?').get(day);
+    if (!r) return null;
+    return {
+      day: r.day,
+      fetched: Number(r.fetched) || 0,
+      opinions: Number(r.opinions) || 0,
+      points: safeJsonParse(r.points, []),
+      topics: safeJsonParse(r.topics, []),
+      ran_at: r.ran_at || '',
+      cost_credits: Number(r.cost_credits) || 0,
+      source: r.source || 'local',
+    };
+  }
+
+  upsertDay({ day, fetched, opinions, points, topics, ran_at, cost_credits, source }) {
+    const existing = this.db.prepare('SELECT * FROM days WHERE day = ?').get(day);
+    const nextFetched = fetched ?? (existing ? existing.fetched : 0);
+    const nextOpinions = opinions ?? (existing ? existing.opinions : 0);
+    const nextPoints = points !== undefined ? JSON.stringify(points) : (existing ? existing.points : '[]');
+    const nextTopics = topics !== undefined ? JSON.stringify(topics) : (existing ? existing.topics : '[]');
+    const nextRanAt = ran_at || (existing ? existing.ran_at : nowIso());
+    const nextCost = cost_credits !== undefined ? cost_credits : (existing ? existing.cost_credits : 0);
+    const nextSource = source || (existing ? existing.source : 'local');
+    this.db.prepare(`
+      INSERT INTO days (day, fetched, opinions, points, topics, ran_at, cost_credits, source)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(day) DO UPDATE SET
+        fetched = excluded.fetched,
+        opinions = excluded.opinions,
+        points = excluded.points,
+        topics = excluded.topics,
+        ran_at = excluded.ran_at,
+        cost_credits = excluded.cost_credits,
+        source = excluded.source
+    `).run(day, nextFetched, nextOpinions, nextPoints, nextTopics, nextRanAt, nextCost, nextSource);
+  }
+
+  hydrateItem(r) {
+    if (!r) return null;
+    return {
+      id: Number(r.id),
+      tid: r.tid,
+      day: r.day,
+      lane: r.lane,
+      grp: r.grp,
+      grp_label: GROUPS[r.grp] || '',
+      author: r.author,
+      author_name: r.author_name || r.author,
+      followers: Number(r.followers) || 0,
+      url: r.url,
+      text_en: r.text_en || '',
+      lang: r.lang || '',
+      posted_at: r.posted_at || null,
+      posted_label: r.posted_label || '',
+      likes: Number(r.likes) || 0,
+      replies: Number(r.replies) || 0,
+      quotes: Number(r.quotes) || 0,
+      rts: Number(r.rts) || 0,
+      views: Number(r.views) || 0,
+      burst: Number(r.burst) || 1,
+      score: Number(r.score) || 0,
+      heat: Number(r.heat) || 0,
+      stage: Number(r.stage) || 0,
+      topic: r.topic || '',
+      claim_zh: r.claim_zh || '',
+      text_zh: r.text_zh || '',
+      pro_zh: r.pro_zh || '',
+      con_zh: r.con_zh || '',
+      pro_pct: Number(r.pro_pct ?? 50),
+      angles: safeJsonParse(r.angles, []),
+      quote_line: r.quote_line || '',
+      crux: r.crux || '',
+      crux_json: safeJsonParse(r.crux_json, {}),
+      replies_count_cached: safeJsonParse(r.replies_json, []).length,
+      saved: Number(r.saved) || 0,
+      hidden: Number(r.hidden) || 0,
+      source: r.source || 'local',
+      updated: r.updated || '',
+    };
+  }
+
+  getItemsByDay(day, { includeHidden = true, minStage = 2, limit = 120 } = {}) {
+    const hidSql = includeHidden ? '' : 'AND hidden = 0';
+    const rows = this.db
+      .prepare(`SELECT * FROM items WHERE day = ? AND stage >= ? ${hidSql} ORDER BY hidden ASC, score DESC, heat DESC LIMIT ?`)
+      .all(day, minStage, limit);
+    return rows.map((r) => this.hydrateItem(r));
+  }
+
+  getPendingCounts(day) {
+    const r0 = this.db.prepare('SELECT COUNT(*) AS n FROM items WHERE day = ? AND stage = 0 AND replies >= 60 AND LENGTH(text_en) >= 30').get(day);
+    const r2 = this.db.prepare('SELECT COUNT(*) AS n FROM items WHERE day = ? AND stage = 2').get(day);
+    const r3 = this.db.prepare('SELECT COUNT(*) AS n FROM items WHERE day = ? AND stage = 3').get(day);
+    return {
+      raw_pending: Number(r0?.n || 0),
+      deep_pending: Number(r2?.n || 0),
+      deep_done: Number(r3?.n || 0),
+    };
+  }
+
+  getItemById(id) {
+    const r = this.db.prepare('SELECT * FROM items WHERE id = ?').get(Number(id));
+    return this.hydrateItem(r);
+  }
+
+  searchItems(query, days = 30, limit = 30) {
+    const since = dayMinus(days);
+    const like = `%${query}%`;
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM items
+        WHERE stage >= 2 AND hidden = 0 AND day >= ?
+          AND (claim_zh LIKE ? OR text_zh LIKE ? OR text_en LIKE ? OR topic LIKE ? OR author LIKE ? OR author_name LIKE ? OR crux LIKE ?)
+        ORDER BY day DESC, score DESC
+        LIMIT ?
+      `)
+      .all(since, like, like, like, like, like, like, like, limit);
+    return rows.map((r) => this.hydrateItem(r));
+  }
+
+  upsertSyncedItem(item) {
+    const existing = this.db.prepare('SELECT id, angles, quote_line, saved, hidden, replies_json FROM items WHERE tid = ?').get(item.tid);
+    const now = nowIso();
+    if (existing) {
+      this.db.prepare(`
+        UPDATE items SET
+          day = ?, lane = ?, grp = CASE WHEN ? != '' THEN ? ELSE grp END,
+          author = ?, author_name = ?, url = ?, text_en = ?, posted_label = ?,
+          likes = ?, replies = ?, quotes = ?, burst = ?, score = ?, heat = ?,
+          stage = MAX(stage, ?), topic = ?, claim_zh = ?, text_zh = ?,
+          pro_zh = CASE WHEN ? != '' THEN ? ELSE pro_zh END,
+          con_zh = CASE WHEN ? != '' THEN ? ELSE con_zh END,
+          pro_pct = ?, crux = ?, crux_json = ?, source = 'live_sync', updated = ?
+        WHERE id = ?
+      `).run(
+        item.day, item.lane, item.grp || '', item.grp || '',
+        item.author, item.author_name, item.url, item.text_en, item.posted_label || '',
+        item.likes, item.replies, item.quotes, item.burst, item.score, item.heat,
+        item.stage, item.topic, item.claim_zh, item.text_zh,
+        item.pro_zh || '', item.pro_zh || '',
+        item.con_zh || '', item.con_zh || '',
+        item.pro_pct, item.crux || '', JSON.stringify(item.crux_json || {}), now,
+        existing.id
+      );
+      return Number(existing.id);
+    }
+    const res = this.db.prepare(`
+      INSERT INTO items (
+        tid, day, lane, grp, author, author_name, followers, url, text_en, lang,
+        posted_at, posted_label, likes, replies, quotes, rts, views, burst, score, heat,
+        stage, topic, claim_zh, text_zh, pro_zh, con_zh, pro_pct, angles, quote_line,
+        crux, crux_json, source, updated
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'live_sync', ?)
+    `).run(
+      item.tid, item.day, item.lane || 'list', item.grp || '', item.author || '', item.author_name || '',
+      item.followers || 0, item.url || '', item.text_en || '', item.lang || '',
+      item.posted_at || null, item.posted_label || '', item.likes || 0, item.replies || 0,
+      item.quotes || 0, item.rts || 0, item.views || 0, item.burst || 1, item.score || 0, item.heat || 0,
+      item.stage || 3, item.topic || '', item.claim_zh || '', item.text_zh || '',
+      item.pro_zh || '', item.con_zh || '', item.pro_pct ?? 50,
+      JSON.stringify(item.angles || []), item.quote_line || '',
+      item.crux || '', JSON.stringify(item.crux_json || {}), now
+    );
+    return Number(res.lastInsertRowid);
+  }
+
+  upsertTweet(tw, lane, grp, day) {
+    if (!tw || !tw.id || tw.retweeted_tweet) return null;
+    const a = tw.author && typeof tw.author === 'object' ? tw.author : {};
+    const tid = String(tw.id);
+    const likes = Number(tw.likeCount || 0);
+    const replies = Number(tw.replyCount || 0);
+    const quotes = Number(tw.quoteCount || 0);
+    const rts = Number(tw.retweetCount || 0);
+    const views = Number(tw.viewCount || 0);
+    const followers = Number(a.followers || 0);
+    const handle = String(a.userName || '');
+    const authorName = String(a.name || handle).slice(0, 190);
+    const now = nowIso();
+
+    const existing = this.db.prepare('SELECT id FROM items WHERE tid = ?').get(tid);
+    if (existing) {
+      this.db.prepare(
+        'UPDATE items SET likes=?, replies=?, quotes=?, rts=?, views=?, followers=?, updated=? WHERE id=?'
+      ).run(likes, replies, quotes, rts, views, followers, now, existing.id);
+      return Number(existing.id);
+    }
+
+    let postedAt = null;
+    if (tw.createdAt) {
+      const d = new Date(tw.createdAt);
+      if (!Number.isNaN(d.getTime())) {
+        postedAt = d.toISOString().replace('T', ' ').slice(0, 19);
+      }
+    }
+    const url = tw.url || `https://x.com/${handle}/status/${tid}`;
+    const res = this.db.prepare(`
+      INSERT INTO items (
+        tid, day, lane, grp, author, author_name, followers, url, text_en, lang,
+        posted_at, likes, replies, quotes, rts, views, source, updated
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'local', ?)
+    `).run(
+      tid, day, lane, grp || '', handle, authorName, followers, url,
+      String(tw.text || ''), String(tw.lang || '').slice(0, 8), postedAt,
+      likes, replies, quotes, rts, views, now
+    );
+
+    if (lane === 'list' && handle && followers > 0) {
+      this.db.prepare(
+        'UPDATE accounts SET followers = ?, name = ? WHERE LOWER(handle) = LOWER(?)'
+      ).run(followers, authorName, handle);
+    }
+    return Number(res.lastInsertRowid);
+  }
+
+  /* ---------------- Accounts ---------------- */
+
+  getAccounts(activeOnly = false) {
+    const where = activeOnly ? 'WHERE active = 1' : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM accounts ${where} ORDER BY grp, followers DESC, handle`)
+      .all();
+    const hits = this.getHits30d();
+    return rows.map((r) => {
+      const localHits = hits[r.handle.toLowerCase()] || 0;
+      return {
+        id: Number(r.id),
+        handle: r.handle,
+        name: r.name || r.handle,
+        grp: r.grp,
+        grp_label: GROUPS[r.grp] || r.grp,
+        followers: Number(r.followers) || 0,
+        followers_fmt: r.followers ? formatCount(r.followers) : '',
+        active: Number(r.active) || 1,
+        hits: Math.max(localHits, Number(r.live_hits) || 0),
+        added: r.added || '',
+      };
+    });
+  }
+
+  getHits30d() {
+    const since = dayMinus(30);
+    const rows = this.db
+      .prepare('SELECT LOWER(author) AS a, COUNT(*) AS n FROM items WHERE stage >= 2 AND day >= ? GROUP BY LOWER(author)')
+      .all(since);
+    const map = {};
+    for (const r of rows) map[r.a] = Number(r.n);
+    return map;
+  }
+
+  getSuggestedAccounts() {
+    const since = dayMinus(7);
+    const rows = this.db.prepare(`
+      SELECT i.author, MAX(i.author_name) AS name, MAX(i.followers) AS followers, COUNT(*) AS n
+      FROM items i
+      LEFT JOIN accounts a ON LOWER(a.handle) = LOWER(i.author)
+      WHERE a.id IS NULL AND i.stage >= 2 AND i.day >= ?
+      GROUP BY LOWER(i.author)
+      HAVING n >= 3
+      ORDER BY n DESC
+      LIMIT 12
+    `).all(since);
+    return rows.map((r) => ({
+      author: r.author,
+      name: r.name || r.author,
+      followers: Number(r.followers) || 0,
+      followers_fmt: r.followers ? formatCount(r.followers) : '',
+      n: Number(r.n),
+    }));
+  }
+
+  addAccounts(rawHandles, grp = 'tech') {
+    const group = GROUPS[grp] ? grp : 'tech';
+    const regex = /(?:x\.com\/|twitter\.com\/|@)?([A-Za-z0-9_]{1,15})/g;
+    const stop = new Set(['x', 'com', 'twitter', 'https', 'http', 'www', 'status']);
+    const seen = new Set();
+    let added = 0;
+    const now = nowIso();
+    const stmt = this.db.prepare('INSERT OR IGNORE INTO accounts (handle, grp, added) VALUES (?, ?, ?)');
+    let m;
+    while ((m = regex.exec(String(rawHandles || ''))) !== null) {
+      const h = m[1];
+      const low = h.toLowerCase();
+      if (stop.has(low) || seen.has(low)) continue;
+      seen.add(low);
+      const res = stmt.run(h, group, now);
+      if (res.changes > 0) added++;
+    }
+    return added;
+  }
+
+  upsertSyncedAccount({ handle, name, grp, followers, live_hits }) {
+    const group = GROUPS[grp] ? grp : 'tech';
+    const existing = this.db.prepare('SELECT id FROM accounts WHERE LOWER(handle) = LOWER(?)').get(handle);
+    if (existing) {
+      this.db.prepare(`
+        UPDATE accounts SET
+          name = CASE WHEN ? != '' THEN ? ELSE name END,
+          grp = ?,
+          followers = CASE WHEN ? > 0 THEN ? ELSE followers END,
+          live_hits = MAX(live_hits, ?)
+        WHERE id = ?
+      `).run(name || '', name || '', group, followers || 0, followers || 0, live_hits || 0, existing.id);
+      return;
+    }
+    this.db.prepare(
+      'INSERT OR IGNORE INTO accounts (handle, name, grp, followers, live_hits, added) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(handle, name || handle, group, followers || 0, live_hits || 0, nowIso());
+  }
+
+  moveAccount(id, grp) {
+    const group = GROUPS[grp] ? grp : 'tech';
+    this.db.prepare('UPDATE accounts SET grp = ? WHERE id = ?').run(group, Number(id));
+  }
+
+  removeAccount(id) {
+    this.db.prepare('DELETE FROM accounts WHERE id = ?').run(Number(id));
+  }
+
+  /* ---------------- Creator Actions & Vault ---------------- */
+
+  toggleHide(id, hidden) {
+    this.db.prepare('UPDATE items SET hidden = ? WHERE id = ?').run(hidden ? 1 : 0, Number(id));
+  }
+
+  saveCreatorNote(itemId, kind, customNote = '') {
+    const item = this.getItemById(itemId);
+    if (!item) throw new Error('找不到该观点条目');
+    if (kind !== 'topic' && kind !== 'memo') throw new Error('不支持的类型');
+
+    const cj = item.crux_json || {};
+    const proLines = (cj.pro || []).map((p) => `  - **${p.k}**：${p.t}`).join('\n');
+    const conLines = (cj.con || []).map((p) => `  - **${p.k}**：${p.t}`).join('\n');
+    const anglesLines = (item.angles || []).map((a) => `- ${a}`).join('\n');
+
+    const title = (item.claim_zh || item.text_en).slice(0, 48);
+    const sections = [
+      `# ${title}`,
+      '',
+      `- 日期：${item.day}`,
+      `- 作者：${item.author_name} (@${item.author})`,
+      `- 争议度：${item.score}（支持约 ${item.pro_pct}% / 反对约 ${100 - item.pro_pct}%）`,
+      item.topic ? `- 话题：${item.topic}` : null,
+      `- 原帖：${item.url}`,
+      '',
+      '## 原文与译文',
+      '',
+      `> ${item.text_en}`,
+      item.text_zh && item.text_zh !== item.text_en ? `\n中文：${item.text_zh}` : null,
+      '',
+      item.crux ? `## 争议焦点\n\n**${item.crux}**\n` : null,
+      proLines ? `### 支持方核心论点\n${proLines}\n` : (item.pro_zh ? `### 支持方\n${item.pro_zh}\n` : null),
+      conLines ? `### 反对方核心论点\n${conLines}\n` : (item.con_zh ? `### 反对方\n${item.con_zh}\n` : null),
+      anglesLines ? `## 切入角度\n\n${anglesLines}\n` : null,
+      item.quote_line ? `## 语录卡金句\n\n「${item.quote_line}」\n` : null,
+      customNote ? `## 我的笔记\n\n${customNote}\n` : null,
+      kind === 'memo' ? '\n#锋面\n' : '\n#锋面 #选题\n',
+    ].filter((x) => x !== null).join('\n');
+
+    const cfg = this.getConfig();
+    const sub = kind === 'topic' ? 'topics' : 'memos';
+    const outDir = path.join(cfg.export_dir, sub);
+    fs.mkdirSync(outDir, { recursive: true });
+    const safeAuthor = (item.author || 'unknown').replace(/[^A-Za-z0-9_-]/g, '');
+    const fileName = `${item.day}_${safeAuthor}_${item.id}.md`;
+    const mdPath = path.join(outDir, fileName);
+    fs.writeFileSync(mdPath, sections, 'utf8');
+
+    const bit = kind === 'topic' ? 1 : 2;
+    this.db.prepare('UPDATE items SET saved = saved | ? WHERE id = ?').run(bit, item.id);
+
+    const existing = this.db.prepare('SELECT id FROM saved_notes WHERE item_id = ? AND kind = ?').get(item.id, kind);
+    const now = nowIso();
+    if (existing) {
+      this.db.prepare('UPDATE saved_notes SET title=?, content=?, md_path=?, created_at=? WHERE id=?')
+        .run(title, sections, mdPath, now, existing.id);
+      return { id: Number(existing.id), kind, title, md_path: mdPath, saved: item.saved | bit };
+    }
+
+    const res = this.db.prepare(`
+      INSERT INTO saved_notes (item_id, kind, day, author, score, title, content, url, md_path, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(item.id, kind, item.day, item.author, item.score, title, sections, item.url, mdPath, now);
+    return { id: Number(res.lastInsertRowid), kind, title, md_path: mdPath, saved: item.saved | bit };
+  }
+
+  listCreatorNotes(kind = '', limit = 50) {
+    if (kind === 'topic' || kind === 'memo') {
+      return this.db
+        .prepare('SELECT * FROM saved_notes WHERE kind = ? ORDER BY created_at DESC LIMIT ?')
+        .all(kind, limit);
+    }
+    return this.db
+      .prepare('SELECT * FROM saved_notes ORDER BY created_at DESC LIMIT ?')
+      .all(limit);
+  }
+
+  deleteCreatorNote(noteId) {
+    const row = this.db.prepare('SELECT * FROM saved_notes WHERE id = ?').get(Number(noteId));
+    if (!row) return false;
+    this.db.prepare('DELETE FROM saved_notes WHERE id = ?').run(Number(noteId));
+    if (row.item_id) {
+      const bit = row.kind === 'topic' ? 1 : 2;
+      this.db.prepare('UPDATE items SET saved = saved & ? WHERE id = ?').run(~bit, row.item_id);
+    }
+    if (row.md_path && fs.existsSync(row.md_path)) {
+      try { fs.unlinkSync(row.md_path); } catch { /* ignore */ }
+    }
+    return true;
+  }
+
+  getVaultCounts() {
+    const t = this.db.prepare("SELECT COUNT(*) AS n FROM saved_notes WHERE kind = 'topic'").get();
+    const m = this.db.prepare("SELECT COUNT(*) AS n FROM saved_notes WHERE kind = 'memo'").get();
+    return { topics: Number(t?.n || 0), memos: Number(m?.n || 0) };
+  }
+}
